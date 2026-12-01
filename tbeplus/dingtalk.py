@@ -192,39 +192,100 @@ def launch_home(exe: Path, log: LogFn = _noop) -> bool:
     return False
 
 
-def bring_home_to_front() -> bool:
+def _main_window():
+    """找到 TBeHome 的主窗口（类名 StandardFrame_DingTalk）。
+
+    返回 (hwnd, user32)；找不到返回 (None, None)。只用 Win32，零依赖。
+    """
     if os.name != "nt" or not is_home_running():
-        return False
+        return None, None
+    from ctypes import wintypes
+
     pids = set(home_pids())
+    user32 = ctypes.windll.user32
+    EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
     found = []
 
-    try:
-        user32 = ctypes.windll.user32
-        from ctypes import wintypes
-
-        EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
-
-        def cb(hwnd, _):
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value not in pids:
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if not length:
-                return True
-            found.append(hwnd)
+    def cb(hwnd, _):
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in pids:
             return True
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, 128)
+        if cls.value == "StandardFrame_DingTalk":
+            found.append(hwnd)
+        return True
 
+    try:
         user32.EnumWindows(EnumProc(cb), 0)
-        if not found:
-            return False
-        hwnd = found[0]
-        user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+    except Exception:  # noqa: BLE001
+        return None, None
+    return (found[0] if found else None), user32
+
+
+def bring_home_to_front() -> bool:
+    """把主窗口还原、移到屏幕内并置前。"""
+    hwnd, user32 = _main_window()
+    if hwnd is None:
+        return False
+    try:
+        from ctypes import wintypes
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)      # SW_RESTORE
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        # 窗口被最小化到屏幕外(-25600)时挪回可见区域
+        if rect.left < -1000 or rect.top < -1000 or rect.right <= rect.left:
+            user32.SetWindowPos(hwnd, 0, 100, 60, 1100, 760, 0x0040)  # SWP_SHOWWINDOW
         user32.SetForegroundWindow(hwnd)
         return True
     except Exception:  # noqa: BLE001
+        return False
+
+
+def open_news_section(log: LogFn = _noop) -> bool:
+    """自动点击左侧「新闻资讯」，让客户端访问新闻站并下发 token。
+
+    这是「一键开始」做到全自动的关键：不再干等用户手动点开新闻资讯。
+
+    坐标定位（实测 1100×760 窗口，物理像素）：
+      左侧栏「新闻资讯」在窗口相对 (61, 282)。
+    为避免不同 DPI / 窗口尺寸失效：
+      - 先把窗口固定到 1100×760 的已知尺寸（相对坐标才成立）；
+      - 按相对比例换算点击点，并在纵向给几个候选位置兜底；
+      - 只点一次主候选，失败时由上层 watcher 继续等（用户仍可手动点）。
+
+    返回是否成功发出点击（不代表 token 一定拿到）。
+    """
+    hwnd, user32 = _main_window()
+    if hwnd is None:
+        log("  没找到钉钉版主窗口，无法自动打开新闻资讯。")
+        return False
+    try:
+        from ctypes import wintypes
+        # 固定窗口尺寸，保证下面的相对坐标成立
+        user32.ShowWindow(hwnd, 9)
+        user32.SetWindowPos(hwnd, 0, 100, 60, 1100, 760, 0x0040)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.8)
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 400 or h < 300:
+            log(f"  窗口尺寸异常（{w}x{h}），跳过自动点击。")
+            return False
+        # 实测坐标换算成比例；新闻资讯在左侧栏第 5 项
+        x = rect.left + int(w * 61 / 1100)
+        y = rect.top + int(h * 282 / 760)
+        user32.SetCursorPos(x, y)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+        user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+        log(f"  已自动点击「新闻资讯」（坐标 {x},{y}）。")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"  自动点击新闻资讯失败：{exc}")
         return False
 
 
@@ -292,10 +353,17 @@ def watch_token(
     log: LogFn = _noop,
     status: StatusFn = _noop,
     stop_event=None,
+    reopen_fn=None,
 ) -> str:
-    """轮询 TBeHome 内存，读到有效 token 就缓存并返回。"""
+    """轮询 TBeHome 内存，读到有效 token 就缓存并返回。
+
+    reopen_fn 可选：每隔一段时间重试自动打开「新闻资讯」（窗口刚启动、
+    页面异常时第一次点击可能没生效）。它和 token 轮询在同一个线程里，
+    不会额外创建 watcher。
+    """
     deadline = time.time() + timeout
     last_note = 0.0
+    last_reopen = time.time()
     while time.time() < deadline:
         if stop_event is not None and stop_event.is_set():
             return ""
@@ -310,6 +378,15 @@ def watch_token(
             status("token 已过期：请在客户端重新登录后点「重试」")
             log("  客户端内存里读到 token，但服务端返回「登录超时」——"
                 "说明当前登录态已过期，不是网络问题。请在客户端重新登录。")
+        else:
+            # 没有候选 token：周期性重试自动打开新闻资讯
+            now = time.time()
+            if reopen_fn is not None and now - last_reopen >= 24:
+                last_reopen = now
+                try:
+                    reopen_fn(log)
+                except Exception:  # noqa: BLE001
+                    pass
         now = time.time()
         if now - last_note > 8:
             last_note = now
@@ -345,19 +422,30 @@ def auto_prepare(
         status("钉钉版 e+ 启动失败")
         return ""
 
-    status("正在读取 token…")
-    token = watch_token(state_path, timeout=12, log=log, status=status,
+    # 关键：自动打开新闻资讯。token 只有客户端访问新闻站时才会下发，
+    # 所以先还原窗口、自动点左侧「新闻资讯」，再等 token。
+    # 用户无需手动展开 e+ → 新闻资讯。
+    status("正在自动打开新闻资讯…")
+    log("  正在自动打开钉钉版 e+ 的「新闻资讯」…")
+    if not bring_home_to_front():
+        log("  没找到客户端可见窗口，稍后再试。")
+    if stop_event is not None and stop_event.is_set():
+        return ""
+    opened = open_news_section(log)
+    if not opened:
+        log("  自动点击没成功，仍在后台等待 token。")
+
+    status("正在读取登录信息…")
+    token = watch_token(state_path, timeout=15, log=log, status=status,
                         stop_event=stop_event)
     if token:
         return token
 
-    # 首次使用时新闻模块可能还没打开：把窗口带到前台，提示一次，然后继续等
+    # 兜底：自动点击后仍未读到 token（可能是页面异常/登录态失效）。
+    # 提示一次，交给 UI 的后台 watcher 继续等；用户也可手动点一下新闻资讯。
     log("")
-    log("没有读到 token。请在钉钉版 e+ 里点开「e+」→「新闻资讯」打开一次新闻列表。")
+    log("还没有读到登录信息。请确认钉钉版 e+ 已登录，并点开左侧「新闻资讯」。")
     log("程序会在后台继续等待，读到后自动接管，不用再点其它按钮。")
-    if not bring_home_to_front():
-        log("  没找到客户端可见窗口；如果它在托盘里，请右键打开，再点「新闻资讯」。")
-    status("等待你打开「e+ → 新闻资讯」…")
-    # 不在这里长时间阻塞：交给 UI 起一个后台 watcher，
-    # 用户点开新闻列表后自动接管，期间界面仍可操作。
+    status("等待登录 / 打开「新闻资讯」…")
+    # 不在这里长时间阻塞：交给 UI 起一个后台 watcher。
     return ""

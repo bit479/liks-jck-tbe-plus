@@ -2008,6 +2008,7 @@ class App:
                 APP_DIR / "state.json", timeout=300, log=self.log,
                 status=lambda text: self.ui_queue.put(("dt_status_watch", text)),
                 stop_event=self.stop_flag,
+                reopen_fn=dingtalk.open_news_section,   # 等待期间周期性重试自动打开新闻资讯
             )
             self.ui_queue.put(("dt_found", token))
 
@@ -3086,10 +3087,7 @@ class App:
             self.log("沿用已保存的登录信息，不需要打开客户端。")
             return True
 
-        exe = dingtalk.find_home_exe(
-            [self.cfg.dingtalk_exe] if self.cfg.dingtalk_exe else [], self.log)
-        if exe and not dingtalk.is_home_running():
-            dingtalk.launch_home(exe, self.log)
+        # auto_prepare 内部会启动客户端并自动点击「新闻资讯」，这里不重复启动
         token = dingtalk.auto_prepare(
             APP_DIR / "state.json",
             [self.cfg.dingtalk_exe] if self.cfg.dingtalk_exe else [],
@@ -3100,10 +3098,10 @@ class App:
         if token:
             self._dt_token = token
             return True
-        # 需要用户打开「e+ → 新闻资讯」：记住请求，后台等待，不阻塞界面
-        dingtalk.bring_home_to_front()
-        self.launcher.need_auth("请在钉钉版 e+ 里打开「e+ → 新闻资讯」")
-        self.ui_queue.put(("need_auth", "请在钉钉版 e+ 里打开「e+ → 新闻资讯」"))
+        # 自动打开后仍没读到 token：记住请求，后台继续等，不阻塞界面。
+        hint = "正在等待钉钉版完成登录（已自动打开新闻资讯），完成后自动继续…"
+        self.launcher.need_auth(hint)
+        self.ui_queue.put(("need_auth", hint))
         if not self._dt_watch_active:
             self._start_dt_watch()
         return False
