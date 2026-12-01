@@ -147,14 +147,19 @@ class NewsApi:
                 break
         if not aid:
             return "unknown"
-        try:
-            self.detail(aid)
-        except NewsAuthError:
-            return "expired"
-        except NewsApiError:
-            # 超时/网络抖动，说不准，不冤枉 token
-            return "unknown"
-        return "ok"
+        # detail 接口实测经常 20~30 秒（2026-12 实测一次 29.5s），单次超时
+        # 不代表 token 失效。超时先重试一次再下结论，避免把好 token 判死。
+        for attempt in range(2):
+            try:
+                self.detail(aid)
+                return "ok"
+            except NewsAuthError:
+                return "expired"          # 服务端明确回 "登录超时"，才判失效
+            except NewsApiError:
+                if attempt == 0:
+                    continue              # 超时/抖动，重试一次
+                return "unknown"
+        return "unknown"
 
     def list_page(
         self, section_code: str = "", page_no: int = 1, page_size: int = 200

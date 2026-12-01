@@ -132,8 +132,10 @@ DEFAULTS: Dict[str, Any] = {
     "api_base": "https://tbeanews.tbea.com/api",
     # Chromium 对同一个域名只开 6 条并发连接，发太多会排队甚至整体挂死
     "api_concurrency": 6,
-    # 单个请求的最长时间。实测新闻站慢起来要 8 秒以上，卡太死会误判成失败
-    "api_request_timeout": 20.0,
+    # 单个请求的最长时间。实测新闻站慢起来要 8 秒以上，拉 200 篇的列表
+    # 偶尔要 20 秒以上（2026-12 实测一次 24 秒），卡太死会把正常请求
+    # 误判成失败、进而报"没有可处理的文章"。给到 60 秒更稳。
+    "api_request_timeout": 60.0,
     # 一批的 CDP 调用超时（比页面超时长一些）
     "api_batch_timeout": 180.0,
     # 点赞前是否先查一次文章状态。**默认开启**：
@@ -226,7 +228,7 @@ class Config:
     api_batch_size: int = 20
     api_base: str = "https://tbeanews.tbea.com/api"
     api_concurrency: int = 6
-    api_request_timeout: float = 20.0
+    api_request_timeout: float = 60.0
     api_batch_timeout: float = 180.0
     api_read_state: bool = True
     api_verify: bool = False

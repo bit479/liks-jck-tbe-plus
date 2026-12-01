@@ -178,6 +178,8 @@ class LikeEngine:
         if token:
             candidates.append((token, "state.json"))
 
+        unknown_api = None      # detail 超时但列表能通的 token，作为兜底
+        unknown_source = ""
         for token, source in candidates:
             api = NewsApi(token, self.cfg.api_base, timeout=self.cfg.api_request_timeout)
             state = await asyncio.to_thread(api.check_login)
@@ -194,7 +196,18 @@ class LikeEngine:
             if state == "expired":
                 self.log(f"  {source} 里的 token 已失效（服务端回「登录超时」），继续找…")
             else:
-                self.log(f"  {source} 里的 token 暂时校验不了（网络或服务端不稳），继续找…")
+                # detail 接口慢/超时返回 unknown，并不等于 token 失效。
+                # 再用轻量的列表接口复核一次：能取到数据就说明网络和 token
+                # 大体可用，先用它跑，别让一个好 token 因为慢而被判死。
+                self.log(f"  {source} 里的 token 校验超时，用列表接口复核…")
+                try:
+                    items, _count = await asyncio.to_thread(api.list_page, "", 1, 5)
+                    if items:
+                        unknown_api = api
+                        unknown_source = source
+                        self.log(f"  列表接口可用，先沿用 {source} 的 token 继续。")
+                except NewsApiError as exc:
+                    self.log(f"  列表接口也不通（{exc}）。")
 
         # 从已登录客户端进程内存里找。钉钉版只读 TBeHome，绝不读旧版 TBe。
         images = ("TBeHome.exe",) if (self.cfg.dingtalk_news and not self.cfg.portal_cards) else (
@@ -208,10 +221,15 @@ class LikeEngine:
                 remember_token(state_path, token, "客户端内存")
                 self.log("  认证：从客户端内存取到 token，已缓存到 state.json（纯 HTTP 模式）")
                 return True
+        if unknown_api is not None:
+            self.http = unknown_api
+            self._token_source = unknown_source
+            self.log(f"  认证：沿用 {unknown_source} 的 token（详情校验超时，列表可用）")
+            return True
         if self.cfg.dingtalk_news and not self.cfg.portal_cards:
             raise DingtalkTokenRequired(
-                "钉钉版必须先在「账号与连接」里接管 token；"
-                "本模式不会启动或使用旧版 TBe+ 客户端。"
+                "钉钉版没有可用的登录信息。请先登录钉钉版 e+，"
+                "或点主界面的「刷新 Token」，然后重新开始。"
             )
         self.log("  没有可用的新闻站 token，改用客户端会话")
         return False
@@ -875,6 +893,29 @@ class LikeEngine:
                     api.list_page, code, page_no, page_size
                 )
             except NewsApiError as exc:
+                # 首屏超时/抖动时重试一次：新闻站拉 200 篇偶尔要 20 秒以上，
+                # 直接放弃会误报"没有可处理的文章"。
+                if page_no == 1 and ("timed out" in str(exc).lower()
+                                     or "超时" in str(exc)):
+                    self.log(f"  列表首屏较慢（{exc}），重试一次…")
+                    try:
+                        page_items, count = await asyncio.to_thread(
+                            api.list_page, code, page_no, page_size
+                        )
+                    except NewsApiError as exc2:
+                        self.log(f"  重试仍未取到（{exc2}），改用门户卡片列表")
+                        return None
+                    items.extend(page_items)
+                    if total is None:
+                        total = count
+                    pages += 1
+                    last = page_items[-1]
+                    oldest = str(last.get("publish_time") or last.get("create_time") or "")[:10]
+                    if stop_before is not None and oldest and oldest < stop_before.isoformat():
+                        break
+                    if total is not None and len(items) >= total:
+                        break
+                    continue
                 if page_no == 1:
                     self.log(f"  新闻站接口没成功（{exc}），改用门户卡片列表")
                     return None

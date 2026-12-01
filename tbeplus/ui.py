@@ -3178,7 +3178,14 @@ class App:
         self.ui_queue.put(("stage", "正在检查登录"))
         snap = req.snapshot or self.cfg
         probe = LikeEngine(snap, dry_run=False, log=self.log)
-        http_ready = await probe.ensure_http()
+        try:
+            http_ready = await probe.ensure_http()
+        except Exception as exc:  # noqa: BLE001 - 登录不可用时给出清晰状态
+            msg = str(exc) or "登录信息不可用"
+            self.log(f"  登录检查未通过：{msg}")
+            self.launcher.fail(OB.TOKEN_INVALID, msg)
+            self._last_error = msg
+            return
         if not http_ready and req.mode == "old":
             port = self._client_port or client_mod.resolve_debug_port(snap.debug_port)
             if not port:

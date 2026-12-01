@@ -93,10 +93,57 @@ async def case_rejected() -> None:
     check(all(r.get("why") for r in rows), "失败行带回了服务端原因")
 
 
+async def case_unknown_fallback() -> None:
+    """登录校验返回 unknown（detail 超时）但列表可用时，必须沿用该 token。
+
+    这是 2.0.2 线上"用不了"的真实根因：check_login 因 detail 慢返回
+    unknown，旧逻辑把有效 token 判死、抛 DingtalkTokenRequired，任务卡住。
+    """
+    print("\n[4] 校验超时(unknown)但列表可用 → 沿用 token，不抛异常")
+    import tbeplus.engine as eng_mod
+    from pathlib import Path as _P
+
+    cfg = Config()
+    cfg.http_mode = True
+    cfg.portal_cards = []
+    cfg.dingtalk_news = True
+    cfg.api_request_timeout = 5.0
+    eng = LikeEngine(cfg, log=lambda _m: None)
+
+    class FakeApi:
+        def __init__(self, *a, **k):
+            pass
+
+        def check_login(self):
+            return "unknown"          # detail 超时
+
+        def list_page(self, code="", page_no=1, page_size=5):
+            return [{"id": 1}], 1     # 列表可用
+
+    # 让 state.json 里有一个 token，并替换 NewsApi 构造与内存扫描
+    orig_api = eng_mod.NewsApi
+    orig_remember = eng_mod.remembered_token
+    orig_scan = eng_mod.scan_token_in_memory
+    eng_mod.NewsApi = FakeApi
+    eng_mod.remembered_token = lambda _p: "a" * 32
+    eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    try:
+        ok = await eng.ensure_http()
+    finally:
+        eng_mod.NewsApi = orig_api
+        eng_mod.remembered_token = orig_remember
+        eng_mod.scan_token_in_memory = orig_scan
+
+    check(ok is True, "ensure_http 返回 True（沿用超时 token）")
+    check(eng.http is not None, "http 会话已建立")
+    check(eng._token_source == "state.json", f"来源记为 state.json（实际 {eng._token_source}）")
+
+
 async def main() -> int:
     await case_ok()
     await case_expired()
     await case_rejected()
+    await case_unknown_fallback()
     print("\n" + "=" * 52)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过")
