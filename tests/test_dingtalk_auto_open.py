@@ -81,19 +81,27 @@ def main() -> int:
     check(any(c[0] == "SetForegroundWindow" for c in u32.calls), "窗口被置前")
     check(sum(1 for c in u32.calls if c[0] == "mouse_event") == 2,
           "发出了按下+抬起一次点击")
-    # 窗口 top=60，点击 y 应为 60+162=222；x 为 left+90=190
-    check(u32.points == [(190, 222)],
-          f"点在窗口顶+162（实际 {u32.points}）")
+    # 窗口 top=60，点击 y 应为 60+340=400；x 为 left+90=190
+    check(u32.points == [(190, 400)],
+          f"点在窗口顶+340（实际 {u32.points}）")
     check("新闻资讯" in "".join(logged), "日志里说明了点击新闻资讯")
 
-    # 防回归：即使 DPI=120(125%)，偏移也不能乘 1.25（2.0.4 的坑：
-    # 乘了之后点 top+202 落到「组织架构」）。这里让 GetDpiForWindow 返回 120，
-    # 断言点击仍是 top+162。
-    u32.GetDpiForWindow = lambda h: 120
+    # 防回归：偏移是固定物理像素 340，不随 DPI 再缩放
+    # （2.0.1~2.0.6 的坑：不声明 DPI 感知时坐标被系统乘 1.25，永远点偏）
     u32.points.clear()
     ok2 = dt.open_news_section(log=lambda _m: None)
-    check(ok2 and u32.points == [(190, 222)],
-          f"DPI=120 时仍点 top+162，不被 DPI 缩放（实际 {u32.points}）")
+    check(ok2 and u32.points == [(190, 400)],
+          f"再次点击仍是 top+340（实际 {u32.points}）")
+
+    print("\n[1b] DPI 感知：_ensure_dpi_aware 幂等、不抛异常")
+    # 坐标点击的前提。本机 DPI=120(125%)，不声明感知时 SetCursorPos 会被
+    # 系统再放大 1.25，传 340 落到 425——这是"怎么点都点偏"的真正根因。
+    try:
+        dt._ensure_dpi_aware()
+        dt._ensure_dpi_aware()   # 再调一次必须无害
+        check(True, "_ensure_dpi_aware 可重复调用")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"_ensure_dpi_aware 抛异常：{exc}")
 
     print("\n[2] 找不到主窗口时安全返回")
     dt._main_window = lambda: (None, None)

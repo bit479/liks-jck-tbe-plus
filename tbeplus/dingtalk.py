@@ -243,6 +243,7 @@ def _main_window():
     """
     if os.name != "nt" or not is_home_running():
         return None, None
+    _ensure_dpi_aware()      # 坐标点击必须先声明 DPI 感知，否则会被系统缩放
     from ctypes import wintypes
 
     pids = set(home_pids())
@@ -288,12 +289,66 @@ def bring_home_to_front() -> bool:
         return False
 
 
+_dpi_ready = False
+
+
+def _ensure_dpi_aware() -> None:
+    """声明进程 DPI 感知（每进程一次）。
+
+    这是坐标点击准不准的**决定性前提**：本机系统 DPI=120（125%），
+    如果进程不是 DPI 感知的，SetCursorPos 传的坐标会被系统再乘 1.25，
+    传 y=288 实际落到 y=360（"我的日程"），于是怎么点都点偏——
+    2.0.1~2.0.6 反复"点错板块"的真正根因。
+    """
+    global _dpi_ready
+    if _dpi_ready or os.name != "nt":
+        return
+    _dpi_ready = True
+    try:
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:  # noqa: BLE001
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _dismiss_overlays(user32, hwnd, rect) -> None:
+    """收起可能遮挡左侧栏的提示浮层（如「已自动切换至个人版」）。
+
+    做法：按一次 Esc，再点一下窗口顶部搜索栏右侧的空白区——
+    那里不会触发任何菜单，但能把焦点/浮层收掉。失败静默。
+    """
+    try:
+        VK_ESCAPE = 0x1B
+        user32.keybd_event(VK_ESCAPE, 0, 0, 0)
+        user32.keybd_event(VK_ESCAPE, 0, 2, 0)   # KEYEVENTF_KEYUP
+        time.sleep(0.25)
+        # 点搜索栏右侧空白（约窗口宽度 78% 处、顶部 40px），避免误触菜单
+        w = rect.right - rect.left
+        bx = rect.left + int(w * 0.78)
+        by = rect.top + 40
+        user32.SetCursorPos(bx, by)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+        time.sleep(0.2)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # 「新闻资讯」菜单项相对窗口顶部的**固定物理像素**偏移。
-# 实测 975×608 与 1200×760 两窗口下 rect.top+162 都精确命中新闻资讯。
-# 左侧栏顶部头像/搜索区约 0~120，之后菜单每项 46px：
-#   干问办公/消息/应用中心/组织架构/待办/新闻资讯(第6项)。
-# GetWindowRect 返回物理像素（本机 DPI=120），不要再乘 1.25。
-_NEWS_MENU_OFFSET = 162
+# 前提：进程必须先声明 DPI 感知（见 _ensure_dpi_aware）——否则坐标会被
+# 系统按 125% 再缩放，传 340 实际落到 425，怎么点都偏。
+# 声明 DPI 感知后，1500×950 与 1219×750 两种窗口下 rect.top+340
+# 都精确命中新闻资讯（菜单是固定像素布局，不随窗口尺寸变化）。
+_NEWS_MENU_OFFSET = 340
 
 
 def _grab_left_column(rect) -> list:
@@ -403,6 +458,13 @@ def open_news_section(log: LogFn = _noop) -> bool:
         if w < 300 or h < 250:
             log(f"  窗口尺寸异常（{w}x{h}），跳过自动点击。")
             return False
+        # 先把窗口拉到前台并"洗一次"焦点：钉钉客户端偶尔会弹
+        # 「已自动切换至个人版」这类绿色提示浮层，盖住左侧栏，
+        # 导致点击被浮层吃掉、菜单根本不切换（用户看到的"点不到"）。
+        # 按 Esc + 点一下窗口空白处，让浮层收起。
+        user32.SetForegroundWindow(hwnd)
+        _dismiss_overlays(user32, hwnd, rect)
+
         click_x = rect.left + 90
         # 「新闻资讯」菜单项相对窗口顶部是**固定物理像素偏移 162**：
         # 975×608 与 1200×760 两种窗口下点 rect.top+162 都精确命中新闻资讯。
