@@ -109,7 +109,7 @@ MODES = {
         "boards": ["新闻资讯", "开讲了", "进出口公司新闻资讯"],
         "portal": ["新闻资讯", "开讲了"],
         "session": "进出口公司新闻资讯",
-        "empty_log": "还没有日志。先点「准备并接管客户端」，再点「开始点赞」。",
+        "empty_log": "还没有日志。点「一键开始任务」即可自动完成准备并开始点赞。",
     },
     "dingtalk": {
         "title": "钉钉版 TBe+",
@@ -119,7 +119,7 @@ MODES = {
         "boards": ["钉钉版e+新闻资讯"],
         "portal": [],
         "session": None,
-        "empty_log": "还没有日志。建议先在「任务设置」里设一个起始日期，再点「开始点赞」。",
+        "empty_log": "还没有日志。点「一键开始任务」即可；建议先在「任务设置」里设起始日期。",
     },
 }
 
@@ -735,12 +735,12 @@ class App:
         if self.mode == "dingtalk":
             self._btn_attach_idle = "启动 e+" if compact else "启动钉钉版 e+"
             self.btn_attach.set_text(self._btn_attach_idle, "\uE8A7")
-            self.btn_run.set_text("开始任务", "\uE768")
         else:
             self._btn_attach_idle = "准备接管" if compact else "准备并接管客户端"
             self.btn_attach.set_text(self._btn_attach_idle, "\uE72C")
-            self.btn_run.set_text("开始任务", "\uE768")
-        self._btn_dry_idle = "试运行" if compact else "试运行 · 只看不点赞"
+        # 主入口始终是「一键开始」，不随版本/紧凑布局退化成旧的"开始任务"
+        self.btn_run.set_text("一键开始" if compact else "一键开始任务", "\uE768")
+        self._btn_dry_idle = "试运行"
         self.btn_dry.set_text(self._btn_dry_idle, "\uE9CE")
 
     def _intro_home(self) -> None:
@@ -1132,7 +1132,7 @@ class App:
 
     def _layout_actions(self, compact: bool) -> None:
         self._btn_attach_idle = "准备接管" if compact else "准备并接管客户端"
-        self._btn_dry_idle = "试运行" if compact else "试运行 · 只看不点赞"
+        self._btn_dry_idle = "试运行"
         if not self.running:
             self.btn_attach.set_text(self._btn_attach_idle, "\uE72C")
             self.btn_dry.set_text(self._btn_dry_idle, "\uE9CE")
@@ -1246,7 +1246,7 @@ class App:
         brow = tk.Frame(body, bg=C["surface"])
         brow.pack(fill=X, padx=18, pady=(12, 0))
         self._btn_attach_idle = "准备并接管客户端"
-        self._btn_dry_idle = "试运行 · 只看不点赞"
+        self._btn_dry_idle = "试运行"
         self.btn_run = W.Btn(brow, "一键开始任务", self._on_one_click,
                              variant="primary", icon="\uE768", bold=True,
                              width=148, height=38, size=10)
@@ -1293,7 +1293,7 @@ class App:
         self.cur_row = cur
         tk.Label(cur, text="\uE7C3", font=T.icon(8), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT)
-        self.current_var = StringVar(value="还没有开始，点「开始任务」或先「试运行」。")
+        self.current_var = StringVar(value="还没有开始，点右上角「一键开始任务」即可。")
         tk.Label(cur, textvariable=self.current_var, font=T.f(9), fg=C["text2"],
                  bg=C["surface"], anchor="w").pack(side=LEFT, padx=(8, 0),
                                                   fill=X, expand=True)
@@ -2223,7 +2223,8 @@ class App:
         boards = [n for n, chip in self.board_chips.items() if chip.get()]
         self.sum_boards.set(
             "板块：" + ("、".join(boards) if boards else "一个都没选 —— 跑起来不会做任何事"))
-        since = self.since_var.get().strip() or "不限"
+        since_raw = self.since_var.get().strip()
+        since = since_raw or "不限"
         until = ("今天" if self.until_now_var.get()
                  else (self.until_var.get().strip() or "不限"))
         mode = "直接点赞（快）" if self.fast_switch.get() else "查状态 + 点赞（准）"
@@ -2233,7 +2234,7 @@ class App:
         if self.verify_switch.get():
             plan.append("点赞后复查")
         self.sum_plan.set(" · ".join(plan))
-        self._refresh_task_summary(boards, since, until)
+        self._refresh_task_summary(boards, since_raw, until)
 
     def _refresh_task_summary(self, boards: list, since: str, until: str) -> None:
         """主界面「本次任务」摘要：准确展示真实处理范围。"""
