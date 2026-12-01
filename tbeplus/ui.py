@@ -170,6 +170,7 @@ class App:
         self._detect_queued = False
         self._auto_launch_armed = False   # 认证成功后是否自动接着跑
         self._result_summary = ""         # 完成结果摘要（展示在结果区）
+        self._vpn_hint_shown = False      # 本轮是否已弹过"连内网"提示
         self.mode: str | None = None
         self.cur_section: str | None = None
         self.sections: dict = {}
@@ -2335,6 +2336,8 @@ class App:
                 self._show_result_row(payload)
             elif kind == "token_refreshed":
                 self._on_token_refreshed(payload)
+            elif kind == "vpn_hint":
+                self._on_vpn_hint(payload)
             elif kind == "finish":
                 self._finish()
             elif kind == "dt_status":
@@ -2997,6 +3000,7 @@ class App:
                     log=self.log,
                     status=lambda t: self.ui_queue.put(("dt_status", t)),
                     stop_event=self.stop_flag,
+                    on_stuck=lambda msg: self.ui_queue.put(("vpn_hint", msg)),
                 )
             except Exception as exc:  # noqa: BLE001
                 self.log(f"[出错] {exc}")
@@ -3014,7 +3018,7 @@ class App:
             self.pill.set("已就绪", "ok")
             self.stage_var.set("Token 已刷新")
             self.current_var.set(f"Token 已刷新（{masked}），可以开始任务。")
-            self.toast.show(f"Token 已刷新：{masked}", "ok")
+            self._toast(f"Token 已刷新：{masked}", "ok")
             self.log(f"Token 已刷新并保存：{masked}")
             self._refresh_status()
             self._refresh_connect()
@@ -3023,8 +3027,31 @@ class App:
             self.stage_var.set("没抓到 Token")
             self.current_var.set(
                 "没抓到有效 Token。请确认钉钉版 e+ 已登录后重试。")
-            self.toast.show("没抓到有效 Token，请确认客户端已登录", "warn")
+            self._toast("没抓到有效 Token，请确认客户端已登录", "warn")
             self.log("没抓到有效 Token。请确认钉钉版 e+ 已登录、新闻资讯能正常打开。")
+
+    def _on_vpn_hint(self, message: str) -> None:
+        """新闻资讯加载超时/卡住：弹窗推荐用 aTrust 连公司内网后重试。"""
+        self.log("提示：" + message)
+        self.pill.set("需要内网", "warn")
+        self.stage_var.set("连不上新闻站")
+        # 避免重复弹窗：同一轮只弹一次
+        if getattr(self, "_vpn_hint_shown", False):
+            return
+        self._vpn_hint_shown = True
+        try:
+            retry = messagebox.askretrycancel(
+                "建议连接公司内网后重试",
+                message + "\n\n连好内网后点「重试」，程序会重新打开新闻资讯并抓取登录信息。",
+                parent=self.root,
+            )
+        except Exception:  # noqa: BLE001
+            retry = False
+        self._vpn_hint_shown = False
+        if retry:
+            self.log("用户选择在网络就绪后重试。")
+            if self.mode == "dingtalk":
+                self._on_refresh_token()
 
     def _on_one_click(self) -> None:
         """主入口：一个按钮完成准备、认证与执行。"""
@@ -3153,6 +3180,7 @@ class App:
             log=self.log,
             status=lambda text: self.ui_queue.put(("dt_status", text)),
             stop_event=self.stop_flag,
+            on_stuck=lambda msg: self.ui_queue.put(("vpn_hint", msg)),
         )
         if token:
             self._dt_token = token
@@ -3183,6 +3211,10 @@ class App:
         except Exception as exc:  # noqa: BLE001 - 登录不可用时给出清晰状态
             msg = str(exc) or "登录信息不可用"
             self.log(f"  登录检查未通过：{msg}")
+            # 若是网络不通导致的（没连公司内网），弹窗建议用 aTrust 连内网重试
+            if not await asyncio.to_thread(dingtalk.network_reachable):
+                self.log("  新闻站连不上：多半是没有连接公司内网。")
+                self.ui_queue.put(("vpn_hint", dingtalk.vpn_hint()))
             self.launcher.fail(OB.TOKEN_INVALID, msg)
             self._last_error = msg
             return

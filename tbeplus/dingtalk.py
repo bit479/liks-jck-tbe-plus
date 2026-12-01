@@ -42,6 +42,50 @@ def home_pids() -> List[int]:
 
 
 # ---------------------------------------------------------------------------
+# 公司内网 / aTrust VPN
+# ---------------------------------------------------------------------------
+# 新闻站 tbeanews.tbea.com 属于公司内网资源，离开内网时页面会一直转圈、
+# 接口请求超时。用户已装 aTrust（深信服）VPN，检测它在不在运行，
+# 好在"卡住"时给出对得上的提示。
+ATRUST_IMAGES = ("aTrustAgent.exe", "aTrustTray.exe", "aTrustXtunnel.exe")
+
+
+def is_atrust_running() -> bool:
+    """aTrust VPN 客户端是否在运行（任一进程存在即可）。"""
+    for image in ATRUST_IMAGES:
+        try:
+            if newsapi._pids(image):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+def vpn_hint() -> str:
+    """给用户看的一句提示：推荐用 aTrust 连公司内网后重试。"""
+    if is_atrust_running():
+        return ("新闻资讯加载很慢或卡住了：很可能是 aTrust 还没连上公司内网。"
+                "请确认 aTrust 已连接公司内网，再点「重试」。")
+    return ("新闻资讯加载很慢或卡住了：新闻站在公司内网，"
+            "请先用 aTrust VPN 连接公司内网，再点「重试」。")
+
+
+def network_reachable(timeout: float = 8.0) -> bool:
+    """轻量探测新闻站是否可达（走公开列表接口，不依赖 token）。
+
+    用于区分"卡住是因为没连内网/VPN"还是"登录态问题"：
+    真正连上内网时，即便接口慢，8 秒基本也能拿到响应；完全连不上
+    才会超时。返回 True 表示内网通。
+    """
+    try:
+        api = NewsApi("", timeout=timeout)
+        items, _count = api.list_page("", 1, 1)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------------------
 # 查找 TBeHome.exe
 # ---------------------------------------------------------------------------
 def _valid(path: Optional[Path]) -> Optional[Path]:
@@ -485,6 +529,7 @@ def auto_prepare(
     log: LogFn = _noop,
     status: StatusFn = _noop,
     stop_event=None,
+    on_stuck=None,
 ) -> str:
     """一键准备：优先复用缓存 token，否则启动新版客户端并接管。
 
@@ -527,6 +572,17 @@ def auto_prepare(
 
     # 兜底：自动点击后仍未读到 token（可能是页面异常/登录态失效）。
     # 提示一次，交给 UI 的后台 watcher 继续等；用户也可手动点一下新闻资讯。
+    # 超时：先判断是不是"没连公司内网"导致的页面卡住。
+    # 内网通 → 只是登录态问题；内网不通 → 强烈建议用 aTrust 连内网后重试。
+    if on_stuck is not None:
+        if not network_reachable():
+            log("  新闻站连不上：多半是没有连接公司内网。")
+            try:
+                on_stuck(vpn_hint())
+            except Exception:  # noqa: BLE001
+                pass
+            status("连不上新闻站，建议先连公司内网")
+            return ""
     log("")
     log("还没有读到登录信息。请确认钉钉版 e+ 已登录，并点开左侧「新闻资讯」。")
     log("程序会在后台继续等待，读到后自动接管，不用再点其它按钮。")
@@ -541,6 +597,7 @@ def refresh_token(
     log: LogFn = _noop,
     status: StatusFn = _noop,
     stop_event=None,
+    on_stuck=None,
 ) -> str:
     """「刷新 Token」按钮：强制重新抓取一次登录信息（忽略缓存）。
 
@@ -584,5 +641,14 @@ def refresh_token(
             log("  这一轮没读到，重新打开一次新闻资讯再试…")
             time.sleep(2)
 
+    # 两轮都没抓到：判断是不是没连公司内网，给用户明确建议。
+    if on_stuck is not None and not network_reachable():
+        log("  新闻站连不上：多半是没有连接公司内网。")
+        try:
+            on_stuck(vpn_hint())
+        except Exception:  # noqa: BLE001
+            pass
+        status("连不上新闻站，建议先连公司内网")
+        return ""
     status("没有抓到有效 Token")
     return ""

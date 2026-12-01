@@ -153,6 +153,61 @@ def main() -> int:
     dt.is_home_running = orig_running
     dt.find_home_exe = orig_find
 
+    print("\n[6] 卡住检测：内网不通时弹 VPN 提示")
+    orig_reach = dt.network_reachable
+    orig_hint = dt.vpn_hint
+    orig_running = dt.is_home_running
+    orig_find = dt.find_home_exe
+    orig_open = dt.open_news_section
+    orig_bring = dt.bring_home_to_front
+    orig_tokens = dt.tokens_from_home
+    orig_sleep = dt.time.sleep
+
+    dt.is_home_running = lambda: True
+    dt.find_home_exe = lambda *a, **k: Path(r"C:\TBeHome.exe")
+    dt.open_news_section = lambda log=None: True
+    dt.bring_home_to_front = lambda: True
+    dt.tokens_from_home = lambda *a, **k: []
+    dt.network_reachable = lambda timeout=8.0: False      # 没连内网
+    dt.vpn_hint = lambda: "请用 aTrust 连接公司内网后重试"
+    dt.time.sleep = lambda s: None
+
+    stuck_msgs = []
+    dt.refresh_token(Path("x"), log=lambda _m: None,
+                     on_stuck=lambda m: stuck_msgs.append(m))
+    check(stuck_msgs == ["请用 aTrust 连接公司内网后重试"],
+          f"刷新 Token 卡住时给出 VPN 提示（实际 {stuck_msgs}）")
+
+    stuck2 = []
+    dt.auto_prepare(Path("x"), log=lambda _m: None,
+                    on_stuck=lambda m: stuck2.append(m))
+    check(stuck2 == ["请用 aTrust 连接公司内网后重试"],
+          "一键准备卡住时给出 VPN 提示")
+
+    print("\n[7] 内网通则不该误弹 VPN 提示")
+    dt.network_reachable = lambda timeout=8.0: True
+    dt.tokens_from_home = lambda *a, **k: ["a" * 32]
+    orig_valid = dt.find_valid_token_from_home
+    orig_remember = dt.newsapi.remember_token
+    dt.find_valid_token_from_home = lambda status=None: "a" * 32
+    dt.newsapi.remember_token = lambda p, t, s: None
+    stuck3 = []
+    tok = dt.refresh_token(Path("x"), log=lambda _m: None,
+                           on_stuck=lambda m: stuck3.append(m))
+    check(tok == "a" * 32, "内网通时正常拿到 token")
+    check(stuck3 == [], "内网通时不弹 VPN 提示")
+
+    dt.network_reachable = orig_reach
+    dt.vpn_hint = orig_hint
+    dt.is_home_running = orig_running
+    dt.find_home_exe = orig_find
+    dt.open_news_section = orig_open
+    dt.bring_home_to_front = orig_bring
+    dt.tokens_from_home = orig_tokens
+    dt.time.sleep = orig_sleep
+    dt.find_valid_token_from_home = orig_valid
+    dt.newsapi.remember_token = orig_remember
+
     print("\n" + "=" * 56)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过")
