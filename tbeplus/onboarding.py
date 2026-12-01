@@ -143,12 +143,19 @@ def _real_probes(cfg: Config, state_path: Path) -> _Probes:
         return newsapi.remembered_token(state_path)
 
     def token_valid(value: str) -> bool:
-        return bool(value) and dingtalk.token_valid(value)
+        # 启动探测阶段**只判断有没有 token，不做网络校验**。
+        # 之前这里调 dingtalk.token_valid() 打新闻站详情接口，而详情接口
+        # 实测慢到 20~30 秒（还带重试），导致界面长时间卡在「正在识别…」，
+        # 用户点开始只会提示"请先选择工作版本"，看起来就是"程序用不了"。
+        # 真正的有效性校验放到一键开始的认证阶段去做（那里有超时兜底）。
+        return bool(value)
 
     return _Probes(
         remembered=lambda: _mode_remembered(state_path),
         old_exe=old_exe,
-        old_port=lambda: client_mod.resolve_debug_port(cfg.debug_port) or 0,
+        # 启动识别用 fast：不扫端口（完整扫描 20 个端口要 30 秒，
+        # 界面会卡在"正在识别…"，用户以为程序用不了）
+        old_port=lambda: client_mod.resolve_debug_port(cfg.debug_port, fast=True) or 0,
         old_running=client_mod.is_client_running,
         home_exe=home_exe,
         home_running=dingtalk.is_home_running,

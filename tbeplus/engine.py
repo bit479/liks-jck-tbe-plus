@@ -178,36 +178,43 @@ class LikeEngine:
         if token:
             candidates.append((token, "state.json"))
 
-        unknown_api = None      # detail 超时但列表能通的 token，作为兜底
+        # 认证阶段**不调慢的 detail 接口**（实测 20~30 秒，还会重试）。
+        # 只用"token 格式 + 公开列表接口是否可达"做快速判断：
+        #   - token 32 位 hex、列表接口能返回数据 → 直接接受，进入运行；
+        #   - 运行中真正点赞时若服务端回「登录超时」，引擎会标 auth-expired，
+        #     那时再提示刷新 token，比在开始前卡 30 秒体验好得多。
+        unknown_api = None      # 列表能通但 detail 没验证的 token，作为兜底
         unknown_source = ""
         for token, source in candidates:
             api = NewsApi(token, self.cfg.api_base, timeout=self.cfg.api_request_timeout)
-            state = await asyncio.to_thread(api.check_login)
-            if state == "ok":
+            # 1) 先做一次很轻的"能不能连上新闻站"探测
+            try:
+                items, _count = await asyncio.to_thread(api.list_page, "", 1, 5)
+            except NewsApiError as exc:
+                self.log(f"  {source} 的列表接口不通（{exc}），继续找…")
+                continue
+            if not items:
+                self.log(f"  {source} 的列表为空，继续找…")
+                continue
+            # 2) 列表可达：token 是 32 位 hex 就认为可用（真正的有效性由运行期兜底）
+            ok_format = len(token) == 32 and all(
+                c in "0123456789abcdefABCDEF" for c in token)
+            if ok_format:
                 self.http = api
                 self._token_source = source
                 remember_token(state_path, token, source)
                 self.log(f"  认证：纯 HTTP 模式（token 来自 {source}），不需要客户端在线")
                 return True
-            # check_login 打的是需要登录的接口，所以 "expired" 能确定是
-            # token 过期了，而不是"网络不通"。原来用公开的列表接口校验，
-            # 过期 token 也能过，于是它被一路带进点赞环节，整批全军覆没
-            # 还被误判成服务端限流。
-            if state == "expired":
-                self.log(f"  {source} 里的 token 已失效（服务端回「登录超时」），继续找…")
-            else:
-                # detail 接口慢/超时返回 unknown，并不等于 token 失效。
-                # 再用轻量的列表接口复核一次：能取到数据就说明网络和 token
-                # 大体可用，先用它跑，别让一个好 token 因为慢而被判死。
-                self.log(f"  {source} 里的 token 校验超时，用列表接口复核…")
-                try:
-                    items, _count = await asyncio.to_thread(api.list_page, "", 1, 5)
-                    if items:
-                        unknown_api = api
-                        unknown_source = source
-                        self.log(f"  列表接口可用，先沿用 {source} 的 token 继续。")
-                except NewsApiError as exc:
-                    self.log(f"  列表接口也不通（{exc}）。")
+            # 3) 格式不对：再走一次完整校验，尽量救回来
+            state = await asyncio.to_thread(api.check_login)
+            if state == "ok":
+                self.http = api
+                self._token_source = source
+                remember_token(state_path, token, source)
+                self.log(f"  认证：纯 HTTP 模式（token 来自 {source}）")
+                return True
+            unknown_api = api
+            unknown_source = source
 
         # 从已登录客户端进程内存里找。钉钉版只读 TBeHome，绝不读旧版 TBe。
         images = ("TBeHome.exe",) if (self.cfg.dingtalk_news and not self.cfg.portal_cards) else (

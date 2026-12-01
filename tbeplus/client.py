@@ -295,12 +295,22 @@ def is_tbe_debug_port(port: int) -> bool:
     return False
 
 
-def resolve_debug_port(preferred: int, log: LogFn = _noop):
+def resolve_debug_port(preferred: int, log: LogFn = _noop, fast: bool = False):
     """找出当前真正可以用的调试端口。
 
     先看配置里的，再往后扫一段——因为上一次可能因为端口冲突自动换过端口，
     客户端还在那个端口上跑着。
+
+    fast=True 时只探测配置端口本身、且不阻塞等待（探测未开端口要等 1.5 秒，
+    20 个端口就是 30 秒）。启动时的环境识别必须用 fast，否则界面会卡半分钟。
     """
+    if fast:
+        # 只对配置端口做一次快速探测；连不上就认为"没有已接管的端口"，
+        # 交给真正需要接管时再做完整扫描。
+        try:
+            return preferred if is_debug_port_open(preferred, timeout=0.25) else None
+        except Exception:  # noqa: BLE001
+            return None
     for offset in range(PORT_SCAN_COUNT):
         port = preferred + offset
         if is_tbe_debug_port(port):

@@ -9,5 +9,5 @@
     ui       图形界面
 """
 
-__version__ = "2.0.5"
+__version__ = "2.0.6"
 __all__ = ["config", "ws", "cdp", "client", "dingtalk", "engine", "ui", "motion"]

@@ -146,6 +146,35 @@ def main() -> int:
     check(request.snapshot.api_rate == 1.4, "请求快照不被后续 UI 修改污染")
     check(request.snapshot is not cfg, "快照是独立对象")
 
+    print("\n[14] 启动探测必须快（不能做网络校验/端口全扫）")
+    # 2.0.5 的真凶：detect 里扫 20 个调试端口(1.5s each)+ 校验 token 打慢接口，
+    # 启动卡 30 秒，界面停在"正在识别…"，用户以为程序用不了。
+    import time as _t
+    probes = ob._Probes(
+        remembered=lambda: "",
+        old_exe=lambda: "C:/TBe.exe",
+        old_port=lambda: 0,
+        old_running=lambda: False,
+        home_exe=lambda: "C:/TBeHome.exe",
+        home_running=lambda: True,
+        token=lambda: "a" * 32,
+        token_valid=lambda v: bool(v),   # 只看格式，不打网络
+    )
+    t0 = _t.time()
+    d = ob.detect(Config(), None, probes=probes)
+    elapsed = _t.time() - t0
+    check(elapsed < 0.5, f"探测耗时 {elapsed*1000:.0f}ms < 500ms")
+    # 两版都有信号时本就该让用户选；关键是"快速给出结论"，不能卡住
+    check(d.mode in ("dingtalk", "old") or d.need_choice,
+          f"探测给出结论（mode={d.mode!r} need_choice={d.need_choice}）")
+
+    # 真实探测函数也必须快：不能因为是真实实现就慢回去
+    from tbeplus import client as _client
+    t0 = _t.time()
+    _client.resolve_debug_port(9222, fast=True)
+    fast_elapsed = _t.time() - t0
+    check(fast_elapsed < 1.0, f"fast 端口探测 {fast_elapsed*1000:.0f}ms < 1000ms")
+
     print("\n" + "=" * 56)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过：")
