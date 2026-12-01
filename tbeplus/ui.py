@@ -2325,10 +2325,7 @@ class App:
                 self.stage_var.set(payload)
                 self.current_var.set(payload)
             elif kind == "result":
-                self.result_var.set(self._short_result(payload))
-                if not self.result_row.winfo_manager():
-                    self.result_row.pack(fill=X, padx=18, pady=(4, 4),
-                                         before=self.cur_row)
+                self._show_result_row(payload)
             elif kind == "finish":
                 self._finish()
             elif kind == "dt_status":
@@ -2822,10 +2819,7 @@ class App:
                 self.pill.set("失败", "err")
                 self.stage_var.set("任务失败")
                 self.current_var.set(self._last_error[:90])
-                self.result_var.set(self._last_error[:90])
-                if not self.result_row.winfo_manager():
-                    self.result_row.pack(fill=X, padx=18, pady=(4, 4),
-                                         before=self.cur_row)
+                self._show_result_row(self._last_error[:90])
             elif self.stop_flag.is_set() or state == OB.STOPPED:
                 self.pill.set("已停止", "warn")
                 self.stage_var.set("已停止")
@@ -2835,10 +2829,7 @@ class App:
                 self.stage_var.set("已完成")
                 self.current_var.set("完成。可以再跑一次补上没成功的文章。")
                 if self._result_summary:
-                    self.result_var.set(self._short_result(self._result_summary))
-                    if not self.result_row.winfo_manager():
-                        self.result_row.pack(fill=X, padx=18, pady=(4, 4),
-                                             before=self.cur_row)
+                    self._show_result_row(self._result_summary)
         self.finished_ok = (state == OB.COMPLETED and not self._last_error)
         if self.started_at:
             self.last_elapsed = time.monotonic() - self.started_at
@@ -2846,6 +2837,19 @@ class App:
             self.elapsed_var.set(f"用时 {sec // 60:02d}:{sec % 60:02d}")
         self._recalc()
         self._sync_attach_button()
+
+    def _show_result_row(self, summary: str) -> None:
+        """显示完成结果条。cur_row 未 pack 时不能用 before，避免 TclError。"""
+        if not getattr(self, "result_row", None):
+            return
+        self.result_var.set(self._short_result(summary))
+        row = self.result_row
+        if row.winfo_manager():
+            return
+        if self.cur_row.winfo_manager():
+            row.pack(fill=X, padx=18, pady=(4, 4), before=self.cur_row)
+        else:
+            row.pack(fill=X, padx=18, pady=(4, 4))
 
     def _short_result(self, summary: str) -> str:
         """把 summarize() 的多行文本压成一行，展示在结果区。"""
