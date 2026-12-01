@@ -36,6 +36,7 @@ from . import client as client_mod
 from . import dingtalk
 from . import motion
 from . import newsapi
+from . import onboarding as OB
 from . import theme as T
 from . import widgets as W
 from .app_icon import asset
@@ -163,6 +164,12 @@ class App:
         self._dt_auto_tried = False
         self._dt_watch_active = False
         self._last_error = ""
+        # 一键动线：统一启动状态机 + 探测到的环境快照
+        self.launcher = OB.LaunchController()
+        self.detection: OB.Detection | None = None
+        self._detect_queued = False
+        self._auto_launch_armed = False   # 认证成功后是否自动接着跑
+        self._result_summary = ""         # 完成结果摘要（展示在结果区）
         self.mode: str | None = None
         self.cur_section: str | None = None
         self.sections: dict = {}
@@ -242,7 +249,9 @@ class App:
         self.body.pack(fill=BOTH, expand=True)
         self._build_mode_page()
         self._build_shell()
-        self._show_mode_select()
+        # 不再无条件停在版本选择页：后台探测环境，能确定就自动进入工作界面，
+        # 有歧义才回退到版本选择。探测期间先显示一个简短的引导页。
+        self._boot_mode_select()
 
         self._install_grips()
         self._make_taskbar_window()
@@ -605,8 +614,13 @@ class App:
         dt_card.pack(side=LEFT)
         self.mode_cards = [old_card, dt_card]
 
+        self.mode_hint_var = StringVar(value="")
+        hint = tk.Label(center, textvariable=self.mode_hint_var, font=T.f(10),
+                        fg=C["text2"], bg=C["bg"], justify="center",
+                        wraplength=520)
+        hint.pack(pady=(16, 0))
         tk.Label(center, text="进入后可以随时在「任务设置」里切换版本",
-                 font=T.f(10), fg=C["text3"], bg=C["bg"]).pack(pady=(18, 0))
+                 font=T.f(10), fg=C["text3"], bg=C["bg"]).pack(pady=(10, 0))
 
     def _on_mode_page_configure(self, event) -> None:
         """入口页居中：只接受整数像素坐标，避免缩放后边缘发虚。"""
@@ -630,12 +644,60 @@ class App:
         # 入口卡直接显示：不再 after(80) + 逐卡 40ms 交错淡入。
         # 所有核心组件在同一次布局里就位，保证首帧完整。
 
+    # ------------------------------------------------------------------
+    # 首次启动：自动识别工作版本
+    # ------------------------------------------------------------------
+    def _boot_mode_select(self) -> None:
+        """先显示版本选择页（可达状态），同时后台探测环境。
+
+        探测结束后通过 ui_queue 回到主线程处理结果：能唯一确定就直接
+        `_enter_mode`，有歧义/没找到就留在选择页并显示引导。
+        """
+        self._show_mode_select()
+        if getattr(self, "mode_hint_var", None) is not None:
+            self.mode_hint_var.set("正在识别这台电脑上的工作版本…")
+
+        def work() -> None:
+            try:
+                detection = OB.detect(self.cfg, APP_DIR / "state.json")
+            except Exception as exc:  # noqa: BLE001 - 探测失败退回选择页
+                detection = OB.Detection(
+                    need_choice=True,
+                    reason="自动识别没成功，请手动选择版本。",
+                    guide=str(exc),
+                )
+            self.ui_queue.put(("detected", detection))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_detection(self, detection: OB.Detection) -> None:
+        """主线程消费探测结果。"""
+        self.detection = detection
+        # 有效 token 直接带进工作会话，避免认证阶段再查一遍
+        if detection.token and detection.token_valid:
+            self._dt_token = detection.token
+        # 用户已经手动选了版本（或测试直接进入），以用户为准，探测不覆盖
+        if self.mode is not None:
+            return
+        if detection.mode in ("old", "dingtalk") and not self.running:
+            self._enter_mode(detection.mode)
+            self.log(f"自动识别：{detection.reason}")
+            return
+        # 留在版本选择页，把判据/引导说清楚
+        if getattr(self, "mode_hint_var", None) is not None:
+            text = detection.reason
+            if detection.guide:
+                text += "\n" + detection.guide
+            self.mode_hint_var.set(text)
+
     def _reveal_mode_cards(self) -> None:
         """保留方法名兼容外部调用；核心界面统一直接显示，不做交错动画。"""
         return
 
     def _enter_mode(self, mode: str) -> None:
         self.mode = mode
+        # 记住用户/自动识别选的版本；下次启动直接沿用（仍会校验有效性）
+        OB.remember_mode(APP_DIR / "state.json", mode)
         self.mode_page.pack_forget()
         self.shell.pack(fill=BOTH, expand=True)
         self._place_grips()
@@ -1104,6 +1166,24 @@ class App:
         self._cards_host = cards
         self._layout_cards(False)
 
+        # ---------------- 本次任务摘要（自动读取配置，无需用户去找）----------------
+        sump = W.Panel(f, fill=C["surface_alt"], stroke=C["stroke"])
+        sump.pack(fill=X, pady=(T.GAP_M, 0))
+        sump.pack_propagate(False)
+        sb = sump.body
+        tk.Label(sb, text="本次任务", font=T.f(11, True), fg=C["text"],
+                 bg=C["surface_alt"], anchor="w").pack(fill=X, padx=16, pady=(9, 2))
+        self.task_summary_var = StringVar(value="")
+        tk.Label(sb, textvariable=self.task_summary_var, font=T.f(9),
+                 fg=C["text2"], bg=C["surface_alt"], anchor="w",
+                 justify="left", wraplength=760).pack(fill=X, padx=16, pady=(0, 6))
+        self.task_range_var = StringVar(value="")
+        tk.Label(sb, textvariable=self.task_range_var, font=T.f(9),
+                 fg=C["text3"], bg=C["surface_alt"], anchor="w",
+                 justify="left", wraplength=760).pack(fill=X, padx=16, pady=(0, 10))
+        sump.fit(extra=6)
+        self.summary_panel = sump
+
         # ---------------- 任务执行 ----------------
         panel = W.Panel(f)
         panel.pack(fill=X, pady=(T.GAP_M, 0))
@@ -1161,35 +1241,52 @@ class App:
         tk.Label(prow, textvariable=self.prog_note, font=T.f(9),
                  fg=C["text3"], bg=C["surface"]).pack(side=RIGHT, padx=(12, 0))
 
-        # 操作按钮（独立一行，窗口变窄也不挤压指标）
+        # 操作按钮：一个主入口「一键开始」，其余降为次要入口。
+        # 一键开始会把 准备→认证→运行 串起来，用户不必再单独点「准备」。
         brow = tk.Frame(body, bg=C["surface"])
         brow.pack(fill=X, padx=18, pady=(12, 0))
         self._btn_attach_idle = "准备并接管客户端"
         self._btn_dry_idle = "试运行 · 只看不点赞"
-        self.btn_run = W.Btn(brow, "开始任务", self._on_run, variant="primary",
-                             icon="\uE768", bold=True, width=110, height=34,
-                             size=9)
+        self.btn_run = W.Btn(brow, "一键开始任务", self._on_one_click,
+                             variant="primary", icon="\uE768", bold=True,
+                             width=148, height=38, size=10)
         self.btn_run.pack(side=LEFT)
-        self.btn_dry = W.Btn(brow, self._btn_dry_idle, self._on_dry_run,
-                             variant="outline", icon="\uE9CE", height=34,
-                             size=9)
-        self.btn_dry.pack(side=LEFT, padx=(8, 0))
         self.btn_stop = W.Btn(brow, "停止", self._on_stop, variant="danger",
-                              icon="\uE71A", width=66, height=34, size=9)
+                              icon="\uE71A", width=66, height=38, size=9)
         self.btn_stop.pack(side=LEFT, padx=(8, 0))
         self.btn_stop.set_enabled(False)
+        self.btn_dry = W.Btn(brow, "试运行", self._on_dry_run,
+                             variant="outline", icon="\uE9CE", height=38,
+                             size=9)
+        self.btn_dry.pack(side=LEFT, padx=(8, 0))
         self.btn_attach = W.Btn(brow, self._btn_attach_idle, self._on_prepare,
-                                variant="secondary", icon="\uE72C", height=34,
+                                variant="ghost", icon="\uE72C", height=38,
                                 size=9)
         self.btn_attach.pack(side=LEFT, padx=(8, 0))
 
-        # 五阶段流程
-        self.steps = W.Steps(body, ("客户端连接", "获取资讯", "资讯筛选",
-                                    "执行点赞", "结果统计"), height=56)
+        # 六阶段流程：连接 → 认证 → 获取 → 筛选 → 点赞 → 统计
+        self.steps = W.Steps(
+            body, ("连接客户端", "身份认证", "获取资讯", "资讯筛选",
+                   "执行点赞", "结果统计"), height=56)
         self.steps.pack(fill=X, padx=18, pady=(14, 0))
 
         self.sections_strip = tk.Frame(body, bg=C["surface"])
-        self.sections_strip.pack(fill=X, padx=18, pady=(4, 0))
+        self.sections_strip.pack(fill=X, pady=(4, 0), padx=18)
+
+        # 完成结果区：结束后自动展示清晰的执行结果 + 补齐失败项入口
+        result = tk.Frame(body, bg=C["surface_alt"])
+        self.result_row = result
+        tk.Label(result, text="\uE7B0", font=T.icon(9), fg=C["ok"],
+                 bg=C["surface_alt"]).pack(side=LEFT, padx=(16, 6), pady=6)
+        self.result_var = StringVar(value="")
+        tk.Label(result, textvariable=self.result_var, font=T.f(10),
+                 fg=C["text"], bg=C["surface_alt"], anchor="w",
+                 justify="left", wraplength=560).pack(
+                     side=LEFT, fill=X, expand=True, pady=6)
+        self.btn_retry = W.Btn(result, "再跑一次", self._on_one_click,
+                               variant="secondary", icon="\uE72C",
+                               height=28, size=8, bg=C["surface_alt"])
+        self.btn_retry.pack(side=RIGHT, padx=16)
 
         cur = tk.Frame(body, bg=C["surface"])
         cur.pack(fill=X, padx=18, pady=(4, 8))
@@ -1552,9 +1649,28 @@ class App:
         self.board_chips: dict = {}
         self.board_panel = p_board
 
+        # ---- 高级设置（折叠）：技术性参数，新手默认看不到 ----
+        p_adv_toggle = W.Panel(holder, fill=C["surface_alt"], stroke=C["stroke"])
+        p_adv_toggle.pack(fill=X, pady=(10, 0))
+        p_adv_toggle.pack_propagate(False)
+        ab = p_adv_toggle.body
+        self._adv_expanded = False
+        self._adv_panels: list = []
+        head_adv = tk.Frame(ab, bg=C["surface_alt"])
+        head_adv.pack(fill=X, padx=16, pady=9)
+        tk.Label(head_adv, text="高级设置", font=T.f(11, True), fg=C["text"],
+                 bg=C["surface_alt"], anchor="w").pack(side=LEFT)
+        tk.Label(head_adv, text="技术参数，一般不用改", font=T.f(9),
+                 fg=C["text3"], bg=C["surface_alt"]).pack(side=LEFT, padx=10)
+        self.btn_adv = W.Btn(head_adv, "展开", self._toggle_advanced,
+                             variant="ghost", icon="\uE76D", width=64,
+                             height=26, size=8, bg=C["surface_alt"])
+        self.btn_adv.pack(side=RIGHT)
+        p_adv_toggle.fit(extra=4)
+
         # ---- 运行参数 ----
         p_run = W.Panel(holder)
-        p_run.pack(fill=X, pady=(10, 0))
+        self._adv_panels.append(p_run)
         self._setting_cards.append(p_run)
         p_run.pack_propagate(False)
         b = p_run.body
@@ -1597,7 +1713,7 @@ class App:
 
         # ---- 连接信息 ----
         p_adv = W.Panel(holder)
-        p_adv.pack(fill=X, pady=(10, 0))
+        self._adv_panels.append(p_adv)
         self._setting_cards.append(p_adv)
         p_adv.pack_propagate(False)
         b = p_adv.body
@@ -1632,7 +1748,22 @@ class App:
 
         self.since_entry.bind("<KeyRelease>", lambda _e: self._refresh_summary())
         self.until_entry.bind("<KeyRelease>", lambda _e: self._refresh_summary())
+        # 默认折叠高级设置
+        for panel in self._adv_panels:
+            panel.pack_forget()
         self.root.after(200, area.refresh)
+
+    def _toggle_advanced(self) -> None:
+        """展开/收起高级设置（快速模式、复查、重启间隔、限速等技术参数）。"""
+        self._adv_expanded = not self._adv_expanded
+        for panel in getattr(self, "_adv_panels", []):
+            if self._adv_expanded:
+                panel.pack(fill=X, pady=(10, 0))
+            else:
+                panel.pack_forget()
+        self.btn_adv.set_text("收起" if self._adv_expanded else "展开",
+                              "\uE76E" if self._adv_expanded else "\uE76D")
+        self.settings_area.refresh()
 
     # ==================================================================
     # 页：账号与连接
@@ -1893,9 +2024,60 @@ class App:
             self.dt_manual_note.set("token 校验通过，已写入 state.json")
         self.pill.set("已接管", "ok")
         self.stage_var.set("token 已接管")
-        self.log("后台已接管 token，可以开始任务。")
+        self.log("后台已接管 token（客户端现已可以关闭）。")
         self._refresh_status()
         self._refresh_connect()
+
+        # 自动恢复：此前是「一键开始」发起的请求正在等登录，
+        # 现在 token 到位，直接接着认证→运行，不用用户再点一次「开始」。
+        pending = self.launcher.take_pending_auth()
+        if pending is not None and self._auto_launch_armed:
+            self.log("登录已完成，自动继续刚才的任务…")
+            self.pill.set("运行中", "run")
+            self.stage_var.set("正在检查登录")
+
+            def worker() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    loop.run_until_complete(self._resume_after_auth(pending))
+                except Exception as exc:  # noqa: BLE001
+                    self._last_error = str(exc)
+                    self.log(f"[出错] {exc}")
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+                    self.ui_queue.put(("finish", None))
+
+            self.worker = threading.Thread(target=worker, daemon=True)
+            self.worker.start()
+
+    async def _resume_after_auth(self, req: OB.LaunchRequest) -> None:
+        """登录成功后的续跑：从认证阶段直接进运行，不重复准备。"""
+        snap = req.snapshot or self.cfg
+        probe = LikeEngine(snap, dry_run=False, log=self.log)
+        if not await probe.ensure_http():
+            self.launcher.fail(OB.TOKEN_INVALID, "登录信息校验没通过，请重新登录")
+            self._last_error = self.launcher.detail
+            return
+        self.launcher.to(OB.READY, "登录完成，开始执行")
+        self.launcher.to(OB.RUNNING, "正在处理新闻")
+        self.ui_queue.put(("stage", "正在获取新闻"))
+        self.running = True
+        engine = LikeEngine(snap, dry_run=False, log=self.log,
+                            stop_flag=self.stop_flag.is_set)
+        results = await engine.run(limit=self.limit_stepper.get())
+        summary = summarize(results)
+        self.log("")
+        self.log(summary)
+        self._result_summary = summary
+        self.ui_queue.put(("result", summary))
+        if self.stop_flag.is_set():
+            self.launcher.cancel()
+        else:
+            self.launcher.finish("已完成")
 
     def _on_open_news(self) -> None:
         exe = dingtalk.find_home_exe(
@@ -1972,7 +2154,8 @@ class App:
     def _on_settings_resize(self, event) -> None:
         pad = max(0, event.width - 880)
         for card in getattr(self, "_setting_cards", []):
-            card.pack_configure(padx=(0, pad))
+            if card.winfo_manager():   # 折叠起来（未 pack）的面板跳过
+                card.pack_configure(padx=(0, pad))
 
     # ==================================================================
     # 板块
@@ -2050,6 +2233,30 @@ class App:
         if self.verify_switch.get():
             plan.append("点赞后复查")
         self.sum_plan.set(" · ".join(plan))
+        self._refresh_task_summary(boards, since, until)
+
+    def _refresh_task_summary(self, boards: list, since: str, until: str) -> None:
+        """主界面「本次任务」摘要：准确展示真实处理范围。"""
+        if not getattr(self, "task_summary_var", None):
+            return
+        mode = self.mode or ""
+        version = MODES.get(mode, {}).get("title", "未选择版本")
+        self.task_summary_var.set(
+            f"{version} · 板块：{'、'.join(boards) if boards else '一个都没选'}"
+            f" · 运行方式：{'直接点赞（快）' if self.fast_switch.get() else '查状态+点赞（准）'}"
+        )
+        # 真实处理范围：不能为了让界面好看就偷偷缩小
+        if since:
+            range_text = f"处理范围：{since} ~ {until or '今天'}"
+        elif mode == "dingtalk":
+            days = max(1, self.cfg.dingtalk_default_days)
+            range_text = (
+                f"处理范围：未设开始日期 → 按程序默认只处理最近 {days} 天"
+                f"（钉钉版新闻上万篇；想处理更多请在「任务设置」里填开始日期）"
+            )
+        else:
+            range_text = "处理范围：未设开始日期 → 不限起始时间，处理全部文章"
+        self.task_range_var.set(range_text)
 
     def _on_range(self, key: str) -> None:
         today = date.today()
@@ -2109,6 +2316,19 @@ class App:
             if kind == "status":
                 self._apply_status(payload["port"], payload["running"],
                                    payload["targets"])
+            elif kind == "detected":
+                self._apply_detection(payload)
+            elif kind == "stage":
+                self.stage_var.set(payload)
+            elif kind == "need_auth":
+                self.pill.set("等待登录", "warn")
+                self.stage_var.set(payload)
+                self.current_var.set(payload)
+            elif kind == "result":
+                self.result_var.set(self._short_result(payload))
+                if not self.result_row.winfo_manager():
+                    self.result_row.pack(fill=X, padx=18, pady=(4, 4),
+                                         before=self.cur_row)
             elif kind == "finish":
                 self._finish()
             elif kind == "dt_status":
@@ -2394,12 +2614,14 @@ class App:
                 self.quality_vars["speed"].set("—")
             self.quality_vars["batch"].set(f"{done}/{total}" if total else "—")
 
-        # 五阶段：连接 → 获取 → 筛选 → 点赞 → 统计
+        # 六阶段：连接 → 认证 → 获取 → 筛选 → 点赞 → 统计
         port_ready = bool(self._client_port) or self.mode == "dingtalk"
+        auth_ready = port_ready or bool(getattr(self, "_dt_token", ""))
         filter_done = self._filter_seen or (total > 0 and done > 0)
         if not self.running and getattr(self, "_last_error", ""):
             states = [
                 "done" if port_ready else "error",
+                "done" if auth_ready else "error",
                 "done" if total else "idle",
                 "done" if filter_done else "idle",
                 "done" if done else "idle",
@@ -2409,6 +2631,7 @@ class App:
         elif self.running:
             states = [
                 "done" if port_ready else "active",
+                "done" if auth_ready else "active",
                 "done" if total else "active",
                 "done" if filter_done else ("active" if total else "idle"),
                 "done" if (total and done >= total) else ("active" if done else "idle"),
@@ -2416,13 +2639,13 @@ class App:
             ]
             self.run_state.configure(text="● 运行中", fg=C["accent"])
         elif done and total and done >= total:
-            states = ["done"] * 5
+            states = ["done"] * 6
             self.run_state.configure(text="● 已完成", fg=C["ok"])
         elif done:
-            states = ["done", "done", "done", "active", "idle"]
+            states = ["done", "done", "done", "done", "active", "idle"]
             self.run_state.configure(text="● 运行中", fg=C["accent"])
         else:
-            states = ["idle"] * 5
+            states = ["idle"] * 6
             self.run_state.configure(text="● 就绪", fg=C["text3"])
         if getattr(self, "steps", None):
             self.steps.set_states(states)
@@ -2515,8 +2738,10 @@ class App:
         self.root.after(500, self._tick)
 
     def _busy(self, busy: bool) -> None:
-        for button in (self.btn_attach, self.btn_dry, self.btn_run):
-            button.set_enabled(not busy)
+        for button in (self.btn_attach, self.btn_dry, self.btn_run,
+                       getattr(self, "btn_retry", None)):
+            if button is not None:
+                button.set_enabled(not busy)
         self.btn_stop.set_enabled(busy)
         self.btn_run.set_loading(busy)
 
@@ -2579,27 +2804,56 @@ class App:
     def _finish(self) -> None:
         self.running = False
         self.starting = False
-        self._busy(False)
+        state = self.launcher.state
         self._refresh_status()
-        if self._last_error:
-            self.pill.set("失败", "err")
-            self.stage_var.set("任务失败")
-            self.current_var.set(self._last_error[:90])
-        elif self.stop_flag.is_set():
-            self.pill.set("已停止", "warn")
-            self.stage_var.set("已停止")
-            self.current_var.set("已停止。已经点上的赞不会重复。")
+
+        if state == OB.LOGIN_REQUIRED:
+            # 需要用户去客户端登录：允许「取消」，但不显示"失败"
+            self._busy(False)
+            self.btn_stop.set_enabled(True)
+            self.btn_stop.set_text("取消", "\uE711")
+            self.pill.set("等待登录", "warn")
+            self.stage_var.set("等待登录")
+            self.current_var.set(self.launcher.detail)
+            self.result_var.set("")
         else:
-            self.pill.set("已完成", "ok")
-            self.stage_var.set("已完成")
-            self.current_var.set("完成。可以再跑一次补上没成功的文章。")
-        self.finished_ok = not bool(self._last_error)
+            self._busy(False)
+            if self._last_error:
+                self.pill.set("失败", "err")
+                self.stage_var.set("任务失败")
+                self.current_var.set(self._last_error[:90])
+                self.result_var.set(self._last_error[:90])
+                if not self.result_row.winfo_manager():
+                    self.result_row.pack(fill=X, padx=18, pady=(4, 4),
+                                         before=self.cur_row)
+            elif self.stop_flag.is_set() or state == OB.STOPPED:
+                self.pill.set("已停止", "warn")
+                self.stage_var.set("已停止")
+                self.current_var.set("已停止。已经点上的赞不会重复。")
+            else:
+                self.pill.set("已完成", "ok")
+                self.stage_var.set("已完成")
+                self.current_var.set("完成。可以再跑一次补上没成功的文章。")
+                if self._result_summary:
+                    self.result_var.set(self._short_result(self._result_summary))
+                    if not self.result_row.winfo_manager():
+                        self.result_row.pack(fill=X, padx=18, pady=(4, 4),
+                                             before=self.cur_row)
+        self.finished_ok = (state == OB.COMPLETED and not self._last_error)
         if self.started_at:
             self.last_elapsed = time.monotonic() - self.started_at
             sec = int(self.last_elapsed)
             self.elapsed_var.set(f"用时 {sec // 60:02d}:{sec % 60:02d}")
         self._recalc()
         self._sync_attach_button()
+
+    def _short_result(self, summary: str) -> str:
+        """把 summarize() 的多行文本压成一行，展示在结果区。"""
+        lines = [l.strip() for l in summary.splitlines() if l.strip()]
+        for i, line in enumerate(lines):
+            if "全部板块合计" in line and i + 1 < len(lines):
+                return lines[i + 1]
+        return lines[0][:100] if lines else "任务已结束"
 
     # ==================================================================
     # 三个按钮
@@ -2682,19 +2936,212 @@ class App:
         return True
 
     def _on_dry_run(self) -> None:
+        if self.launcher.busy:
+            self._toast("正在运行，请稍候", "warn")
+            return
         if self._need_token():
             return
         self._start("试运行（只看不点）", lambda: self._run_job(True))
 
     def _on_run(self) -> None:
-        if self._need_token():
+        """兼容旧调用（CLI/测试）；正式入口走一键 `_on_one_click`。"""
+        self._on_one_click()
+
+    # ==================================================================
+    # 一键开始：准备 → 认证 → 运行，串成一个流程
+    # ==================================================================
+    def _snapshot_config(self) -> Config:
+        """拍一份运行期配置快照；运行中 UI 改设置不会污染这一轮。"""
+        self._apply_settings()
+        since = self.since_var.get().strip()
+        until = "" if self.until_now_var.get() else self.until_var.get().strip()
+        snap = Config(**dict(self.cfg.__dict__))
+        snap.filter_since = since
+        snap.filter_until = until
+        snap.debug_port = self._client_port or self.cfg.debug_port
+        return snap
+
+    def _on_one_click(self) -> None:
+        """主入口：一个按钮完成准备、认证与执行。"""
+        if self.running or self.launcher.busy:
+            self._toast("任务已经在进行中，请先等待或停止", "warn")
             return
-        if not messagebox.askyesno(
-                "开始点赞",
-                "将对所选板块里所有未点赞的文章执行点赞。\n\n确定继续吗？",
-                parent=self.root):
+        if not self.mode:
+            self._toast("请先选择工作版本", "warn")
             return
-        self._start("正式点赞", lambda: self._run_job(False))
+
+        # 一次确认，把「可能重启客户端」与「开始点赞」合并说清楚，
+        # 不再连续弹多个重复对话框。
+        if self.mode == "old":
+            ready = bool(self._client_port)
+            msg = (
+                "将自动完成准备、登录检查并开始点赞。\n\n"
+                + ("" if ready else "如果客户端还没接管，会先关闭它再带调试端口重启；"
+                   "登录状态保留，但正在进行的对话窗口会被中断。\n\n")
+                + "确定开始吗？"
+            )
+        else:
+            ready = bool(self._dt_token or newsapi.remembered_token(
+                APP_DIR / "state.json"))
+            msg = (
+                "将自动完成登录检查并开始点赞。\n\n"
+                + ("" if ready else "如果还没登录，会启动钉钉版 e+ 并提示你打开"
+                   "「e+ → 新闻资讯」；打开后程序会自动继续，不用再点开始。\n\n")
+                + "确定开始吗？"
+            )
+        if not messagebox.askyesno("一键开始任务", msg, parent=self.root):
+            return
+
+        snap = self._snapshot_config()
+        req = OB.LaunchRequest(mode=self.mode, dry_run=False, snapshot=snap)
+        if not self.launcher.begin(req):
+            self._toast("重复点击已忽略", "warn")
+            return
+        self.stop_flag.clear()
+        self._auto_launch_armed = True
+        self._enter_running_ui("一键开始", "正在检查…")
+        self.log("")
+        self.log("===== 一键开始任务 =====")
+
+        def worker() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(self._one_click_job(req))
+            except Exception as exc:  # noqa: BLE001
+                self._last_error = str(exc)
+                self.log(f"[出错] {exc}")
+            finally:
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+                self.ui_queue.put(("finish", None))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+
+    def _enter_running_ui(self, title: str, stage: str) -> None:
+        self.btn_stop.set_text("停止", "\uE71A")
+        self._busy(True)
+        self._reset_progress()
+        self.running = True
+        self.finished_ok = False
+        self._last_error = ""
+        self.started_at = time.monotonic()
+        self.current_time.set(time.strftime("%H:%M:%S"))
+        self.pill.set("连接中", "run")
+        self.stage_var.set(stage)
+        self.result_var.set("")
+        self.result_row.pack_forget()
+        self.log(f"===== {title} =====")
+
+    async def _prepare_for_mode(self, req: OB.LaunchRequest) -> bool:
+        """按版本做一键准备。复用现有 client/dingtalk 能力，不改业务逻辑。"""
+        if req.mode == "old":
+            self.launcher.to(OB.PREPARING, "正在准备老版本 TBe+")
+            self.ui_queue.put(("stage", "正在准备客户端"))
+            found = client_mod.resolve_debug_port(self.cfg.debug_port, self.log)
+            if found:
+                self.cfg.debug_port = found
+                self._client_port = found
+                self.log(f"客户端已处于可接管状态（端口 {found}），不重复重启。")
+                return True
+            exe = client_mod.resolve_client_exe(
+                self.cfg.client_exe_candidates, self.log)
+            if exe is None:
+                chosen = self._ask_client_exe()
+                if not chosen:
+                    self.log("没有选择客户端，已取消。")
+                    self.launcher.fail(OB.PREPARE_CANCELLED, "已取消：未选择客户端")
+                    return False
+                exe = Path(chosen)
+                if client_mod.save_client_exe(exe, self.cfg.client_exe_candidates):
+                    self.log(f"已记住客户端路径：{exe}")
+                self.cfg.client_exe_candidates = [str(exe)] + list(
+                    self.cfg.client_exe_candidates)
+            used = client_mod.restart_client(
+                exe, self.cfg.debug_port, self.cfg.restart_wait_seconds, self.log)
+            if not used:
+                self.launcher.fail(OB.CONNECTION_FAILED, "客户端接管失败，请查看日志")
+                return False
+            self.cfg.debug_port = used
+            self._client_port = used
+            if used != self.cfg.debug_port:
+                client_mod.save_debug_port(used)
+            self.log(f"准备完成（调试端口 {used}）。")
+            return True
+
+        # 钉钉版：缓存 token → 有效直接用；否则启动客户端并后台等 token
+        self.launcher.to(OB.PREPARING, "正在准备钉钉版 e+")
+        self.ui_queue.put(("stage", "正在检查登录"))
+        cached = self._dt_token or newsapi.remembered_token(APP_DIR / "state.json")
+        if cached and dingtalk.token_valid(cached):
+            self._dt_token = cached
+            self.log("沿用已保存的登录信息，不需要打开客户端。")
+            return True
+
+        exe = dingtalk.find_home_exe(
+            [self.cfg.dingtalk_exe] if self.cfg.dingtalk_exe else [], self.log)
+        if exe and not dingtalk.is_home_running():
+            dingtalk.launch_home(exe, self.log)
+        token = dingtalk.auto_prepare(
+            APP_DIR / "state.json",
+            [self.cfg.dingtalk_exe] if self.cfg.dingtalk_exe else [],
+            log=self.log,
+            status=lambda text: self.ui_queue.put(("dt_status", text)),
+            stop_event=self.stop_flag,
+        )
+        if token:
+            self._dt_token = token
+            return True
+        # 需要用户打开「e+ → 新闻资讯」：记住请求，后台等待，不阻塞界面
+        dingtalk.bring_home_to_front()
+        self.launcher.need_auth("请在钉钉版 e+ 里打开「e+ → 新闻资讯」")
+        self.ui_queue.put(("need_auth", "请在钉钉版 e+ 里打开「e+ → 新闻资讯」"))
+        if not self._dt_watch_active:
+            self._start_dt_watch()
+        return False
+
+    async def _one_click_job(self, req: OB.LaunchRequest) -> None:
+        self.launcher.to(OB.CHECKING, "正在识别工作方式…")
+        ready = await self._prepare_for_mode(req)
+        if not ready:
+            # 两种情况：已 fail（取消/连接失败），或在等人工登录
+            if self.launcher.state in (OB.PREPARE_CANCELLED, OB.CONNECTION_FAILED):
+                self._last_error = self.launcher.detail
+            return
+
+        self.launcher.to(OB.AUTHENTICATING, "正在检查登录状态")
+        self.ui_queue.put(("stage", "正在检查登录"))
+        snap = req.snapshot or self.cfg
+        probe = LikeEngine(snap, dry_run=False, log=self.log)
+        http_ready = await probe.ensure_http()
+        if not http_ready and req.mode == "old":
+            port = self._client_port or client_mod.resolve_debug_port(snap.debug_port)
+            if not port:
+                self.launcher.fail(OB.TOKEN_INVALID, self.launcher.detail or
+                                   "登录检查没通过，请查看日志")
+                self._last_error = self.launcher.detail
+                return
+            snap.debug_port = port
+
+        self.launcher.to(OB.READY, "已就绪，开始执行")
+        self.launcher.to(OB.RUNNING, "正在处理新闻")
+        self.ui_queue.put(("stage", "正在获取新闻"))
+        self.running = True
+        engine = LikeEngine(snap, dry_run=False, log=self.log,
+                            stop_flag=self.stop_flag.is_set)
+        results = await engine.run(limit=self.limit_stepper.get())
+        summary = summarize(results)
+        self.log("")
+        self.log(summary)
+        self._result_summary = summary
+        self.ui_queue.put(("result", summary))
+        if self.stop_flag.is_set():
+            self.launcher.cancel()
+        else:
+            self.launcher.finish("已完成")
 
     def _apply_settings(self) -> None:
         mode = self.mode
@@ -2772,12 +3219,14 @@ class App:
                      "「已确认点赞」多少篇，分不清其中多少本来就赞过。")
 
     def _on_stop(self) -> None:
-        if not self.running:
+        if not self.running and not self.launcher.busy:
             return
         self.stop_flag.set()
+        self.launcher.to(OB.STOPPING, "正在停止")
+        self._auto_launch_armed = False
         self.pill.set("正在停止", "warn")
         self.stage_var.set("正在停止")
-        self.log("已请求停止，正在结束当前文章…")
+        self.log("已请求停止，正在结束当前操作…")
 
     # ==================================================================
     def _on_close(self) -> None:
