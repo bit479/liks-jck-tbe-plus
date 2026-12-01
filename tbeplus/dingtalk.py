@@ -244,19 +244,98 @@ def bring_home_to_front() -> bool:
         return False
 
 
+# 左侧栏菜单固定顺序里「新闻资讯」是第 6 项
+# （干问办公/消息通知/应用中心/组织架构/待办通知/新闻资讯/视频会议/…）
+_NEWS_MENU_INDEX = 6
+
+
+def _grab_left_column(rect) -> list:
+    """全屏抓取…… 不，只抓窗口左边缘一条竖带，返回每个浅色文字行的屏幕 y。
+
+    为什么不用 PrintWindow 截窗口：实测窗口截图坐标与鼠标坐标存在约 80px
+    的系统性偏移（非 DPI），用窗口相对坐标点击会点偏。直接抓屏幕像素、
+    定位左侧栏文字行的真实屏幕 y，点击才准。
+
+    返回 [(center_y), ...]（屏幕绝对坐标），失败返回 []。
+    """
+    try:
+        gdi = ctypes.WinDLL("gdi32")
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        SW = user32.GetSystemMetrics(0)
+        SH = user32.GetSystemMetrics(1)
+        hdc = user32.GetDC(0)
+        mem = gdi.CreateCompatibleDC(hdc)
+        bmp = gdi.CreateCompatibleBitmap(hdc, SW, SH)
+        gdi.SelectObject(mem, bmp)
+        gdi.BitBlt(mem, 0, 0, SW, SH, hdc, 0, 0, 0x00CC0020)
+
+        class _BIH(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        bi = _BIH()
+        bi.biSize = ctypes.sizeof(_BIH)
+        bi.biWidth = SW
+        bi.biHeight = -SH
+        bi.biPlanes = 1
+        bi.biBitCount = 32
+        buf = ctypes.create_string_buffer(SW * SH * 4)
+        gdi.GetDIBits(mem, bmp, 0, SH, buf, ctypes.byref(bi), 0)
+        raw = buf.raw
+        gdi.DeleteObject(bmp)
+        gdi.DeleteDC(mem)
+        user32.ReleaseDC(0, hdc)
+
+        # 只在窗口左边缘一条竖带里找浅色文字（避开右侧亮色内容）
+        x0 = max(0, rect.left + 40)
+        x1 = max(x0 + 1, rect.left + 150)
+        y0 = max(0, rect.top)
+        y1 = min(SH, rect.bottom)
+        stride = SW * 4
+        rows = []
+        start = None
+        for y in range(y0, y1):
+            base = y * stride
+            cnt = 0
+            for x in range(x0, x1):
+                p = base + x * 4
+                if raw[p] > 140 and raw[p + 1] > 140 and raw[p + 2] > 140:
+                    cnt += 1
+                    if cnt >= 4:
+                        break
+            if cnt >= 4:
+                if start is None:
+                    start = y
+            else:
+                if start is not None:
+                    if y - start >= 4:
+                        rows.append((start + y - 1) // 2)
+                    start = None
+        if start is not None and y1 - start >= 4:
+            rows.append((start + y1 - 1) // 2)
+        return rows
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def open_news_section(log: LogFn = _noop) -> bool:
     """自动点击左侧「新闻资讯」，让客户端访问新闻站并下发 token。
 
-    这是「一键开始」做到全自动的关键：不再干等用户手动点开新闻资讯。
+    token 只有客户端访问新闻站时才会下发，所以这一步必须自动完成。
 
-    坐标定位（实测 1100×760 窗口，物理像素）：
-      左侧栏「新闻资讯」在窗口相对 (61, 282)。
-    为避免不同 DPI / 窗口尺寸失效：
-      - 先把窗口固定到 1100×760 的已知尺寸（相对坐标才成立）；
-      - 按相对比例换算点击点，并在纵向给几个候选位置兜底；
-      - 只点一次主候选，失败时由上层 watcher 继续等（用户仍可手动点）。
-
-    返回是否成功发出点击（不代表 token 一定拿到）。
+    定位策略（稳健、自适应 DPI/窗口位置/尺寸）：
+      1. 还原并置前主窗口；
+      2. 全屏抓取，在左侧栏找出所有菜单文字行的真实屏幕 y；
+      3. 取第 6 行（新闻资讯）点击；
+      4. 行数不足（菜单被折叠）时退回按窗口高度的经验比例。
+    返回是否发出点击（不代表 token 一定拿到）。
     """
     hwnd, user32 = _main_window()
     if hwnd is None:
@@ -264,21 +343,26 @@ def open_news_section(log: LogFn = _noop) -> bool:
         return False
     try:
         from ctypes import wintypes
-        # 固定窗口尺寸，保证下面的相对坐标成立
         user32.ShowWindow(hwnd, 9)
-        user32.SetWindowPos(hwnd, 0, 100, 60, 1100, 760, 0x0040)
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.8)
         rect = wintypes.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         w = rect.right - rect.left
         h = rect.bottom - rect.top
-        if w < 400 or h < 300:
+        if w < 300 or h < 250:
             log(f"  窗口尺寸异常（{w}x{h}），跳过自动点击。")
             return False
-        # 实测坐标换算成比例；新闻资讯在左侧栏第 5 项
-        x = rect.left + int(w * 61 / 1100)
-        y = rect.top + int(h * 282 / 760)
+        click_x = rect.left + 90
+        rows = _grab_left_column(rect)
+        if len(rows) >= _NEWS_MENU_INDEX:
+            click_y = rows[_NEWS_MENU_INDEX - 1]
+            log(f"  已定位「新闻资讯」菜单（第 {_NEWS_MENU_INDEX} 项，屏幕 y={click_y}）。")
+        else:
+            # 兜底：按实测比例（975×608 窗口下新闻资讯在相对 y≈279）
+            click_y = rect.top + int(h * 279 / 608)
+            log(f"  菜单行识别不足（{len(rows)} 行），改用估算位置 y={click_y}。")
+        x, y = click_x, click_y
         user32.SetCursorPos(x, y)
         user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
         user32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
@@ -448,4 +532,57 @@ def auto_prepare(
     log("程序会在后台继续等待，读到后自动接管，不用再点其它按钮。")
     status("等待登录 / 打开「新闻资讯」…")
     # 不在这里长时间阻塞：交给 UI 起一个后台 watcher。
+    return ""
+
+
+def refresh_token(
+    state_path: Path,
+    candidates: Iterable[str] = (),
+    log: LogFn = _noop,
+    status: StatusFn = _noop,
+    stop_event=None,
+) -> str:
+    """「刷新 Token」按钮：强制重新抓取一次登录信息（忽略缓存）。
+
+    和 auto_prepare 的区别：不信任缓存 token，直接还原客户端 → 自动打开
+    「新闻资讯」→ 扫描内存里的候选 → 校验出有效值保存返回。
+    一次调用内最多尝试两轮，每轮之间重新尝试点开新闻资讯。
+    """
+    exe = find_home_exe(candidates, log)
+    if exe is not None and not is_home_running():
+        status("正在启动钉钉版 e+…")
+        launch_home(exe, log)
+    if not is_home_running():
+        status("钉钉版 e+ 没有在运行")
+        log("  没找到正在运行的钉钉版 e+，无法抓取 Token。")
+        return ""
+
+    for attempt in range(1, 3):
+        if stop_event is not None and stop_event.is_set():
+            return ""
+        status(f"正在打开新闻资讯（第 {attempt} 次）…")
+        bring_home_to_front()
+        open_news_section(log)
+
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if stop_event is not None and stop_event.is_set():
+                return ""
+            tokens = tokens_from_home()
+            if tokens:
+                token = find_valid_token_from_home(status=status)
+                if token:
+                    newsapi.remember_token(state_path, token, "刷新Token")
+                    log("  已抓取到有效 Token（来自钉钉版 e+）。")
+                    return token
+                status("抓到 token 但服务端说已过期：请在客户端重新登录")
+                log("  内存里有 token，但服务端返回「登录超时」——登录态已过期，"
+                    "请先在钉钉版 e+ 重新登录再刷新。")
+                return ""
+            time.sleep(2)
+        if attempt == 1:
+            log("  这一轮没读到，重新打开一次新闻资讯再试…")
+            time.sleep(2)
+
+    status("没有抓到有效 Token")
     return ""

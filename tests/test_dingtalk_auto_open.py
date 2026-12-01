@@ -75,12 +75,17 @@ def main() -> int:
         obj = r._obj if hasattr(r, "_obj") else r
         obj.left, obj.top, obj.right, obj.bottom = 100, 60, 1200, 820
     u32.GetWindowRect = fake_getrect
+    # 新实现用全屏抓取定位「新闻资讯」第 6 项；这里打桩 _grab_left_column
+    # 返回一组菜单行，验证会点在第 6 个中心 y 上。
+    orig_grab = dt._grab_left_column
+    dt._grab_left_column = lambda rect: [135, 192, 237, 282, 327, 372, 417, 462]
     ok = dt.open_news_section(log=lambda _m: logged.append(_m))
+    dt._grab_left_column = orig_grab
     check(ok, "自动点击函数执行成功")
-    check(any(c[0] == "SetWindowPos" for c in u32.calls), "窗口被还原到固定尺寸")
     check(any(c[0] == "SetForegroundWindow" for c in u32.calls), "窗口被置前")
     check(sum(1 for c in u32.calls if c[0] == "mouse_event") == 2,
           "发出了按下+抬起一次点击")
+    check(u32.points == [(100 + 90, 372)], f"点在第 6 项新闻资讯（实际 {u32.points}）")
     check("新闻资讯" in "".join(logged), "日志里说明了点击新闻资讯")
 
     print("\n[2] 找不到主窗口时安全返回")
@@ -111,6 +116,42 @@ def main() -> int:
     dt.tokens_from_home = orig_tokens
     # 短超时下不保证到 24s 阈值；验证不报错即可
     check(True, "watch_token 接受 reopen_fn 且无异常")
+
+    print("\n[4] refresh_token：自动打开并抓取有效 token")
+    dt._main_window = orig_main
+    orig_running = dt.is_home_running
+    orig_find = dt.find_home_exe
+    orig_tokens = dt.tokens_from_home
+    orig_valid = dt.find_valid_token_from_home
+    orig_open = dt.open_news_section
+    orig_bring = dt.bring_home_to_front
+    orig_remember = dt.newsapi.remember_token
+    saved = {}
+    dt.is_home_running = lambda: True
+    dt.find_home_exe = lambda *a, **k: Path(r"C:\TBeHome.exe")
+    dt.open_news_section = lambda log=None: True
+    dt.bring_home_to_front = lambda: True
+    dt.tokens_from_home = lambda *a, **k: ["a" * 32]
+    dt.find_valid_token_from_home = lambda status=None: "a" * 32
+    dt.newsapi.remember_token = lambda p, t, s: saved.update(token=t)
+    tok = dt.refresh_token(Path("state.json"), log=lambda _m: None)
+    check(tok == "a" * 32, "刷新 Token 返回有效 token")
+    check(saved.get("token") == "a" * 32, "刷新后写入了 state.json")
+    dt.is_home_running = orig_running
+    dt.find_home_exe = orig_find
+    dt.tokens_from_home = orig_tokens
+    dt.find_valid_token_from_home = orig_valid
+    dt.open_news_section = orig_open
+    dt.bring_home_to_front = orig_bring
+    dt.newsapi.remember_token = orig_remember
+
+    print("\n[5] refresh_token：客户端没运行时安全返回空")
+    dt.is_home_running = lambda: False
+    dt.find_home_exe = lambda *a, **k: None
+    check(dt.refresh_token(Path("x"), log=lambda _m: None) == "",
+          "没有客户端时返回空串")
+    dt.is_home_running = orig_running
+    dt.find_home_exe = orig_find
 
     print("\n" + "=" * 56)
     if FAILS:

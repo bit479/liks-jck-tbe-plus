@@ -1263,6 +1263,11 @@ class App:
                                 variant="ghost", icon="\uE72C", height=38,
                                 size=9)
         self.btn_attach.pack(side=LEFT, padx=(8, 0))
+        # 刷新 Token：自动打开钉钉版新闻资讯并捕捉登录信息（无需跑完整任务）
+        self.btn_refresh_token = W.Btn(
+            brow, "刷新 Token", self._on_refresh_token, variant="ghost",
+            icon="\uE72C", height=38, size=9)
+        self.btn_refresh_token.pack(side=RIGHT)
 
         # 六阶段流程：连接 → 认证 → 获取 → 筛选 → 点赞 → 统计
         self.steps = W.Steps(
@@ -2328,6 +2333,8 @@ class App:
                 self.current_var.set(payload)
             elif kind == "result":
                 self._show_result_row(payload)
+            elif kind == "token_refreshed":
+                self._on_token_refreshed(payload)
             elif kind == "finish":
                 self._finish()
             elif kind == "dt_status":
@@ -2966,6 +2973,58 @@ class App:
         snap.filter_until = until
         snap.debug_port = self._client_port or self.cfg.debug_port
         return snap
+
+    # ------------------------------------------------------------------
+    # 刷新 Token：自动打开钉钉版新闻资讯并捕捉登录信息
+    # ------------------------------------------------------------------
+    def _on_refresh_token(self) -> None:
+        if self.running or self.launcher.busy:
+            self._toast("任务进行中，请先等待或停止再刷新 Token", "warn")
+            return
+        self.btn_refresh_token.set_loading(True)
+        self.btn_refresh_token.set_enabled(False)
+        self.pill.set("抓取中", "run")
+        self.stage_var.set("正在自动打开新闻资讯并抓取 Token…")
+        self.log("")
+        self.log("===== 刷新 Token =====")
+        self.log("正在还原钉钉版客户端并自动打开「新闻资讯」…")
+
+        def work() -> None:
+            try:
+                token = dingtalk.refresh_token(
+                    APP_DIR / "state.json",
+                    [self.cfg.dingtalk_exe] if self.cfg.dingtalk_exe else [],
+                    log=self.log,
+                    status=lambda t: self.ui_queue.put(("dt_status", t)),
+                    stop_event=self.stop_flag,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"[出错] {exc}")
+                token = ""
+            self.ui_queue.put(("token_refreshed", token))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_token_refreshed(self, token: str) -> None:
+        self.btn_refresh_token.set_loading(False)
+        self.btn_refresh_token.set_enabled(True)
+        if token:
+            self._dt_token = token
+            masked = OB.mask_token(token)
+            self.pill.set("已就绪", "ok")
+            self.stage_var.set("Token 已刷新")
+            self.current_var.set(f"Token 已刷新（{masked}），可以开始任务。")
+            self.toast.show(f"Token 已刷新：{masked}", "ok")
+            self.log(f"Token 已刷新并保存：{masked}")
+            self._refresh_status()
+            self._refresh_connect()
+        else:
+            self.pill.set("未获取", "warn")
+            self.stage_var.set("没抓到 Token")
+            self.current_var.set(
+                "没抓到有效 Token。请确认钉钉版 e+ 已登录后重试。")
+            self.toast.show("没抓到有效 Token，请确认客户端已登录", "warn")
+            self.log("没抓到有效 Token。请确认钉钉版 e+ 已登录、新闻资讯能正常打开。")
 
     def _on_one_click(self) -> None:
         """主入口：一个按钮完成准备、认证与执行。"""
