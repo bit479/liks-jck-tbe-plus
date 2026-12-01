@@ -288,9 +288,12 @@ def bring_home_to_front() -> bool:
         return False
 
 
-# 左侧栏菜单固定顺序里「新闻资讯」是第 6 项
-# （干问办公/消息通知/应用中心/组织架构/待办通知/新闻资讯/视频会议/…）
-_NEWS_MENU_INDEX = 6
+# 「新闻资讯」菜单项相对窗口顶部的**固定物理像素**偏移。
+# 实测 975×608 与 1200×760 两窗口下 rect.top+162 都精确命中新闻资讯。
+# 左侧栏顶部头像/搜索区约 0~120，之后菜单每项 46px：
+#   干问办公/消息/应用中心/组织架构/待办/新闻资讯(第6项)。
+# GetWindowRect 返回物理像素（本机 DPI=120），不要再乘 1.25。
+_NEWS_MENU_OFFSET = 162
 
 
 def _grab_left_column(rect) -> list:
@@ -374,11 +377,14 @@ def open_news_section(log: LogFn = _noop) -> bool:
 
     token 只有客户端访问新闻站时才会下发，所以这一步必须自动完成。
 
-    定位策略（稳健、自适应 DPI/窗口位置/尺寸）：
-      1. 还原并置前主窗口；
-      2. 全屏抓取，在左侧栏找出所有菜单文字行的真实屏幕 y；
-      3. 取第 6 行（新闻资讯）点击；
-      4. 行数不足（菜单被折叠）时退回按窗口高度的经验比例。
+    定位策略：还原并置前主窗口后，点「窗口顶部 + 162 物理像素」——
+    这是实测出来的「新闻资讯」菜单项固定偏移（975×608 与 1200×760 两种
+    窗口下都精确命中，左侧栏菜单不随窗口缩放）。
+
+    不能用窗口高度比例、也不能按"左侧栏第 N 个文字行"：
+    顶部头像/搜索区会混进序号、组织架构那行常被漏检，导致点偏到
+    应用中心/组织架构/视频会议（2.0.1~2.0.4 反复踩的就是这两个坑）。
+
     返回是否发出点击（不代表 token 一定拿到）。
     """
     hwnd, user32 = _main_window()
@@ -398,14 +404,11 @@ def open_news_section(log: LogFn = _noop) -> bool:
             log(f"  窗口尺寸异常（{w}x{h}），跳过自动点击。")
             return False
         click_x = rect.left + 90
-        rows = _grab_left_column(rect)
-        if len(rows) >= _NEWS_MENU_INDEX:
-            click_y = rows[_NEWS_MENU_INDEX - 1]
-            log(f"  已定位「新闻资讯」菜单（第 {_NEWS_MENU_INDEX} 项，屏幕 y={click_y}）。")
-        else:
-            # 兜底：按实测比例（975×608 窗口下新闻资讯在相对 y≈279）
-            click_y = rect.top + int(h * 279 / 608)
-            log(f"  菜单行识别不足（{len(rows)} 行），改用估算位置 y={click_y}。")
+        # 「新闻资讯」菜单项相对窗口顶部是**固定物理像素偏移 162**：
+        # 975×608 与 1200×760 两种窗口下点 rect.top+162 都精确命中新闻资讯。
+        # 注意 GetWindowRect 返回的已是物理像素，本机 DPI=120 也不能再乘 1.25，
+        # 否则会多点 40px 落到「组织架构」（2.0.4 踩过这个坑）。
+        click_y = rect.top + _NEWS_MENU_OFFSET
         x, y = click_x, click_y
         user32.SetCursorPos(x, y)
         user32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN

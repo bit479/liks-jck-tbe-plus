@@ -75,18 +75,25 @@ def main() -> int:
         obj = r._obj if hasattr(r, "_obj") else r
         obj.left, obj.top, obj.right, obj.bottom = 100, 60, 1200, 820
     u32.GetWindowRect = fake_getrect
-    # 新实现用全屏抓取定位「新闻资讯」第 6 项；这里打桩 _grab_left_column
-    # 返回一组菜单行，验证会点在第 6 个中心 y 上。
-    orig_grab = dt._grab_left_column
-    dt._grab_left_column = lambda rect: [135, 192, 237, 282, 327, 372, 417, 462]
+    # 新实现：新闻资讯相对窗口顶部固定偏移 162 物理像素（不按 DPI 再缩放）。
     ok = dt.open_news_section(log=lambda _m: logged.append(_m))
-    dt._grab_left_column = orig_grab
     check(ok, "自动点击函数执行成功")
     check(any(c[0] == "SetForegroundWindow" for c in u32.calls), "窗口被置前")
     check(sum(1 for c in u32.calls if c[0] == "mouse_event") == 2,
           "发出了按下+抬起一次点击")
-    check(u32.points == [(100 + 90, 372)], f"点在第 6 项新闻资讯（实际 {u32.points}）")
+    # 窗口 top=60，点击 y 应为 60+162=222；x 为 left+90=190
+    check(u32.points == [(190, 222)],
+          f"点在窗口顶+162（实际 {u32.points}）")
     check("新闻资讯" in "".join(logged), "日志里说明了点击新闻资讯")
+
+    # 防回归：即使 DPI=120(125%)，偏移也不能乘 1.25（2.0.4 的坑：
+    # 乘了之后点 top+202 落到「组织架构」）。这里让 GetDpiForWindow 返回 120，
+    # 断言点击仍是 top+162。
+    u32.GetDpiForWindow = lambda h: 120
+    u32.points.clear()
+    ok2 = dt.open_news_section(log=lambda _m: None)
+    check(ok2 and u32.points == [(190, 222)],
+          f"DPI=120 时仍点 top+162，不被 DPI 缩放（实际 {u32.points}）")
 
     print("\n[2] 找不到主窗口时安全返回")
     dt._main_window = lambda: (None, None)
