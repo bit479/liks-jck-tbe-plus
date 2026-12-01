@@ -40,6 +40,7 @@ STATUS_KINDS: tuple[tuple[str, str], ...] = (
     ("read-failed", "failed"),
     ("no-change", "failed"),
     ("need-login", "failed"),
+    ("auth-expired", "failed"),
 )
 
 STAGE_LABELS = ("客户端连接", "获取资讯", "资讯筛选", "执行点赞", "结果统计")
@@ -49,7 +50,8 @@ INFO, SUCCESS, KEY, WARN, ERROR = "info", "success", "key", "warn", "error"
 
 _LEVEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (ERROR, ("点赞失败", "读状态失败", "没看到状态变化", "失败", "错误", "异常",
-             "need-login", "like-failed", "read-failed", "no-change", "中断")),
+             "need-login", "like-failed", "read-failed", "no-change", "中断",
+             "登录失效", "auth-expired")),
     (WARN, ("待点赞", "未成功", "超时", "重试", "跳过", "警告", "unclear")),
     (KEY, ("板块", "时间段筛选", "本板块小结", "列表里共", "开始", "完成",
            "接管", "停止")),

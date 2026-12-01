@@ -43,10 +43,15 @@ from .config import APP_DIR, Config, load_config
 from .engine import LikeEngine, parse_user_date, summarize
 from .theme import C
 
-TITLEBAR_H = 46
+TITLEBAR_H = 56
 
 # 逐条日志里的状态文字 → 归类。API 模式打中文，页面模式打英文，两种都要认
 STATUS_KINDS = (
+    # 登录态失效单独归一类：它是一整批都点不了，不该混进"执行失败"
+    ("登录失效", "auth"),
+    ("登录超时", "auth"),
+    ("auth-expired", "auth"),
+    ("need-login", "auth"),
     ("点赞已受理待复查", "unclear"),
     ("新点赞", "liked"),
     ("已确认点赞", "liked"),
@@ -64,7 +69,6 @@ STATUS_KINDS = (
     ("like-failed", "failed"),
     ("read-failed", "failed"),
     ("no-change", "failed"),
-    ("need-login", "failed"),
 )
 
 HOME = "home"
@@ -163,6 +167,12 @@ class App:
         self.cur_section: str | None = None
         self.sections: dict = {}
         self.page = HOME
+        self._sb_w = T.SIDEBAR_W
+        self._sb_collapsed = False
+        self.notifications: list = []          # 通知中心
+        self.run_history: list = []            # 运行记录（内存）
+        self._run_lines: list = []             # 当前运行的日志快照
+        T.init(root)
         motion.init(root)
 
         self._compact: bool | None = None
@@ -180,6 +190,13 @@ class App:
         self._portal_master = list(config.portal_cards)
         self._home_intro_seen: set = set()
         self._filter_seen = False
+        # 统计刷新节流：日志洪水时不要每行都重画四张卡
+        self._stats_dirty = False
+        self._last_recalc = 0.0
+        self._tight = None
+        self._chips_per_row = None
+        self._outline = None
+        self._pending_geo = None
 
         sw, sh = self._work_area()
         w = min(1280, max(820, sw - 40))
@@ -221,6 +238,7 @@ class App:
 
         self._build_titlebar()
         self.body = tk.Frame(root, bg=C["bg"])
+        self.toast = W.Toast(root, C["bg"])
         self.body.pack(fill=BOTH, expand=True)
         self._build_mode_page()
         self._build_shell()
@@ -317,18 +335,27 @@ class App:
         bar.pack_propagate(False)
         self.titlebar = bar
 
-        dark = tk.Frame(bar, bg=C["nav"], width=T.SIDEBAR_W)
+        dark = tk.Frame(bar, bg=C["nav"], width=self._sb_w)
         dark.pack(side=LEFT, fill=Y)
         dark.pack_propagate(False)
+        self._titlebar_dark = dark
 
         px = getattr(self, "_brand_px", 24)
         left = tk.Frame(dark, bg=C["nav"])
-        left.pack(side=LEFT, padx=(16, 0), pady=max(0, (TITLEBAR_H - px) // 2))
+        left.pack(side=LEFT, padx=(16, 0), pady=max(0, (TITLEBAR_H - 32) // 2))
+        self._brand_left = left
         logo = tk.Label(left, image=self._imgs["brand"], bg=C["nav"],
                         bd=0, highlightthickness=0)
         logo.pack(side=LEFT)
-        tk.Label(left, text="TBE+ 自动化中心", font=T.f(10, True),
-                 fg=C["nav_text"], bg=C["nav"]).pack(side=LEFT, padx=(9, 0))
+        brand_col = tk.Frame(left, bg=C["nav"])
+        brand_col.pack(side=LEFT, padx=(10, 0))
+        self._brand_col = brand_col
+        tk.Label(brand_col, text="TBE+ 自动化中心", font=T.f(11, True),
+                 fg=C["nav_text"], bg=C["nav"], anchor="w").pack(anchor="w")
+        self.brand_sub = StringVar(value=f"v{VERSION} · 老版本")
+        tk.Label(brand_col, textvariable=self.brand_sub, font=T.f(8),
+                 fg=C["nav_group"], bg=C["nav"], anchor="w").pack(
+            anchor="w", pady=(1, 0))
 
         # 右侧窗口按钮（浅底，图标用深色）
         clos = W.IconBtn(bar, "\uE8BB", self._on_close, C["bg"],
@@ -344,7 +371,7 @@ class App:
             widget.bind("<ButtonPress-1>", self._drag_start)
             widget.bind("<B1-Motion>", self._drag_move)
             widget.bind("<Double-Button-1>", lambda _e: self._toggle_max())
-        for child in left.winfo_children():
+        for child in (brand_col, *brand_col.winfo_children()):
             child.bind("<ButtonPress-1>", self._drag_start)
             child.bind("<B1-Motion>", self._drag_move)
             child.bind("<Double-Button-1>", lambda _e: self._toggle_max())
@@ -393,12 +420,18 @@ class App:
             except Exception:
                 pass
 
-    def _on_map(self, _event=None) -> None:
-        # 不再在 map / 还原时切换 overrideredirect，也不调 SetWindowPos(FRAMECHANGED)，
-        # 那些都会让窗口重算、重绘，表现出来就是白闪和跳动。只做轻量布局校正。
+    def _on_map(self, event=None) -> None:
+        """窗口映射/任务栏恢复：只确认一次 grip 几何，绝不排延后布局任务。
+
+        Tk 的 bindtags 会让 ``root.bind("<Map>")`` 被所有子控件继承，实测恢复
+        1.2 秒内触发了 194 次（每次都是一次无意义的布局调用）。这里必须先按
+        event.widget 过滤到根窗口，再配合 _place_grips 的几何缓存。
+        """
+        if event is not None and getattr(event, "widget", None) is not self.root:
+            return
         if self.root.state() != "normal":
             return
-        self.root.after(60, self._place_grips)
+        self._place_grips()
 
     def _install_grips(self) -> None:
         """无边框窗口的边缘拖拽热区。
@@ -419,15 +452,28 @@ class App:
             frame.bind("<ButtonPress-1>",
                        lambda e, n=name: self._resize_start(e, n))
             frame.bind("<B1-Motion>", self._resize_move)
+            frame.bind("<ButtonRelease-1>", self._resize_end)
             self._grips[name] = frame
 
     def _place_grips(self) -> None:
+        """摆放边缘热区；几何未变化时直接跳过。
+
+        ``place`` + ``lift`` 每次都会让 Tk 给这 10 个控件发 Configure，
+        而 Configure 又回调本方法——最小化恢复时实测 1 秒内触发了 40+ 次，
+        主线程被无意义的重排占满。缓存几何键即可把整条反馈环切断。
+        """
         if not getattr(self, "_grips", None):
             return
         g = 4
         w, h = self.root.winfo_width(), self.root.winfo_height()
+        if w <= 2 or h <= 2:
+            return
         side = T.SIDEBAR_W if self.mode else g
         side_color = C["nav"] if self.mode else C["bg"]
+        key = (w, h, side, side_color)
+        if getattr(self, "_grip_key", None) == key:
+            return
+        self._grip_key = key
         # 名称 -> (x, y, 宽, 高, 颜色)。标题栏永远深色，侧栏只在实际显示时深色。
         pos = {
             "n": (g, 0, max(0, w - 2 * g), g, C["nav"]),
@@ -445,12 +491,32 @@ class App:
             if str(frame.cget("bg")) != color:
                 frame.configure(bg=color)
             frame.place(x=x, y=y, width=fw, height=fh)
-            frame.lift()
+            # 不再 lift()：热区在 _install_grips() 里最后创建，层级本来就在上面；
+            # 每次 lift 都会产生额外 Configure，是恢复卡顿的主要来源之一。
 
     def _resize_start(self, event, edge: str) -> None:
         self._resize_info = (event.x_root, event.y_root, self.root.winfo_x(),
                              self.root.winfo_y(), self.root.winfo_width(),
                              self.root.winfo_height(), edge)
+        self._pending_geo = None
+        # 轮廓模式不冻结页面：拖动期间窗口尺寸没变，页面本来就不会重排；
+        # 松手后一次 geometry 即可完成唯一一次重排。
+
+    def _resize_end(self, _event=None) -> None:
+        info = self._resize_info
+        self._resize_info = None
+        self._clear_resize_outline()
+        geo = getattr(self, "_pending_geo", None)
+        self._pending_geo = None
+        if info is not None and geo is not None:
+            # 拖动过程只画轮廓；松手才真正改窗口尺寸，只重排这一次
+            x, y, w, h = geo
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        # 缓存作废：让这一次 geometry 触发的 Configure 重新计算紧凑布局
+        self._root_size = None
+        self._page_h = None
+        self._compact_w = None
+        self._grip_key = None
 
     def _resize_move(self, event) -> None:
         if not self._resize_info or self._maximized:
@@ -469,7 +535,42 @@ class App:
         if "n" in edge:
             h = max(minh, oh - dy)
             y = oy + (oh - h)
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._pending_geo = (x, y, w, h)
+        # 关键：拖动期间不调用 root.geometry。Tk 每次改窗口尺寸都会重画
+        # 整窗（本机实测 200–300ms/次，鼠标一拖就卡成幻灯片）。
+        # 改成原生风格的“只画目标边框”，松手后再一次性应用尺寸。
+        self._draw_resize_outline(x, y, w, h)
+
+    def _draw_resize_outline(self, x: int, y: int, w: int, h: int) -> None:
+        """四条 2px 边框组成的轻量轮廓（不改窗口、不触发重排）。"""
+        if not getattr(self, "_outline", None):
+            self._outline = []
+            for _ in range(4):
+                win = tk.Toplevel(self.root)
+                win.overrideredirect(True)
+                win.configure(bg=C["accent"])
+                try:
+                    win.attributes("-topmost", True)
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    win.attributes("-disabled", True)   # 不抢焦点/鼠标
+                except Exception:  # noqa: BLE001
+                    pass
+                self._outline.append(win)
+        top, bottom, left, right = self._outline
+        top.geometry(f"{max(2, w)}x2+{x}+{y}")
+        bottom.geometry(f"{max(2, w)}x2+{x}+{y + max(2, h) - 2}")
+        left.geometry(f"2x{max(2, h - 4)}+{x}+{y + 2}")
+        right.geometry(f"2x{max(2, h - 4)}+{x + max(2, w) - 2}+{y + 2}")
+
+    def _clear_resize_outline(self) -> None:
+        for win in getattr(self, "_outline", None) or []:
+            try:
+                win.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        self._outline = None
 
     # ==================================================================
     # 版本入口页
@@ -478,15 +579,19 @@ class App:
         page = tk.Frame(self.body, bg=C["bg"])
         self.mode_page = page
         center = tk.Frame(page, bg=C["bg"])
-        center.place(relx=0.5, rely=0.46, anchor="center")
+        self._mode_center = center
+        # 用整数像素定位：relx/rely 会产生小数坐标，125% 下整块内容落在
+        # 半像素上，文字与卡片边缘都会发虚。
+        page.bind("<Configure>", self._on_mode_page_configure)
+        center.place(x=0, y=0)
 
         head = tk.Frame(center, bg=C["bg"])
         head.pack(pady=(0, 6))
         tk.Label(head, image=self._imgs["ico44"], bg=C["bg"], bd=0).pack()
-        tk.Label(head, text="选择要运行的版本", font=T.f(15, True),
+        tk.Label(head, text="选择要运行的版本", font=T.f(16, True),
                  fg=C["text"], bg=C["bg"]).pack(pady=(10, 4))
         tk.Label(head, text="两个版本的板块与登录方式不同，请按实际使用的客户端选择。",
-                 font=T.f(10), fg=C["text2"], bg=C["bg"]).pack()
+                 font=T.f(11), fg=C["text2"], bg=C["bg"]).pack()
 
         cards = tk.Frame(center, bg=C["bg"])
         cards.pack(pady=(20, 0))
@@ -501,19 +606,33 @@ class App:
         self.mode_cards = [old_card, dt_card]
 
         tk.Label(center, text="进入后可以随时在「任务设置」里切换版本",
-                 font=T.f(9), fg=C["text3"], bg=C["bg"]).pack(pady=(18, 0))
+                 font=T.f(10), fg=C["text3"], bg=C["bg"]).pack(pady=(18, 0))
+
+    def _on_mode_page_configure(self, event) -> None:
+        """入口页居中：只接受整数像素坐标，避免缩放后边缘发虚。"""
+        center = getattr(self, "_mode_center", None)
+        if center is None or not center.winfo_exists():
+            return
+        w, h = event.width, event.height
+        cw = center.winfo_reqwidth()
+        ch = center.winfo_reqheight()
+        if w <= 2 or h <= 2 or cw <= 2 or ch <= 2:
+            return
+        x, y = (w - cw) // 2, int(h * 0.46 - ch / 2)
+        if (x, y) != getattr(self, "_mode_center_xy", None):
+            self._mode_center_xy = (x, y)
+            center.place(x=x, y=y)
 
     def _show_mode_select(self) -> None:
         self.shell.pack_forget()
         self.mode_page.pack(fill=BOTH, expand=True)
         self._place_grips()
-        self.root.after(80, self._reveal_mode_cards)
+        # 入口卡直接显示：不再 after(80) + 逐卡 40ms 交错淡入。
+        # 所有核心组件在同一次布局里就位，保证首帧完整。
 
     def _reveal_mode_cards(self) -> None:
-        if not motion.is_enabled():
-            return
-        for i, card in enumerate(getattr(self, "mode_cards", [])):
-            card.reveal(delay=i * motion.STAGGER)
+        """保留方法名兼容外部调用；核心界面统一直接显示，不做交错动画。"""
+        return
 
     def _enter_mode(self, mode: str) -> None:
         self.mode = mode
@@ -539,14 +658,15 @@ class App:
             if not self._dt_token and not self._dt_auto_tried:
                 self._dt_auto_tried = True
                 self.root.after(700, self._on_dingtalk_prepare)
-        if mode not in self._home_intro_seen:
-            self._home_intro_seen.add(mode)
-            self.root.after(90, self._intro_home)
+        # 统计卡不再逐卡淡入：_build_page 时已一次画好，进入模式即可见。
         self.root.after(80, self._debounce_compact)
         self._status_busy = False
         self._refresh_status()
 
     def _sync_mode_actions(self) -> None:
+        if hasattr(self, "brand_sub"):
+            self.brand_sub.set(
+                f"v{VERSION} · {'钉钉版' if self.mode == 'dingtalk' else '老版本'}")
         if not getattr(self, "btn_attach", None):
             return
         compact = bool(getattr(self, "_compact", False))
@@ -557,16 +677,13 @@ class App:
         else:
             self._btn_attach_idle = "准备接管" if compact else "准备并接管客户端"
             self.btn_attach.set_text(self._btn_attach_idle, "\uE72C")
-            self.btn_run.set_text("开始点赞", "\uE768")
+            self.btn_run.set_text("开始任务", "\uE768")
         self._btn_dry_idle = "试运行" if compact else "试运行 · 只看不点赞"
         self.btn_dry.set_text(self._btn_dry_idle, "\uE9CE")
 
     def _intro_home(self) -> None:
-        """概览首屏分层出现：统计卡以极短交错淡入，只播一次。"""
-        if not motion.is_enabled():
-            return
-        for i, card in enumerate(getattr(self, "_cards", [])):
-            card.reveal(delay=i * motion.STAGGER)
+        """保留方法名兼容外部调用；统计卡直接显示，不再分层淡入。"""
+        return
 
     def _switch_mode(self) -> None:
         if self.running:
@@ -590,46 +707,61 @@ class App:
         shell = tk.Frame(self.body, bg=C["bg"])
         self.shell = shell
 
-        bar = tk.Frame(shell, bg=C["nav"], width=T.SIDEBAR_W)
+        bar = tk.Frame(shell, bg=C["nav"], width=self._sb_w)
         bar.pack(side=LEFT, fill=Y)
         bar.pack_propagate(False)
         self.sidebar = bar
 
         self.nav: dict = {}
+        self._group_labels: list = []
+        self._nav_boxes: list = []
+
+        # 收起/展开开关：固定在侧栏顶部右侧，两种状态都可见
+        toggle_row = tk.Frame(bar, bg=C["nav"])
+        toggle_row.pack(fill=X, pady=(4, 0))
+        self.sb_toggle = W.Btn(toggle_row, "", self._toggle_sidebar,
+                               variant="ghost", icon="\uE76B", width=28,
+                               height=24, size=11, bg=C["nav"])
+        self.sb_toggle.pack(side=RIGHT, padx=6)
+
         top = tk.Frame(bar, bg=C["nav"])
-        top.pack(fill=X, pady=(12, 0))
+        top.pack(fill=X, pady=(2, 0))
         for group, items in (
             ("工作空间", ((HOME, "任务概览", "\uE80F"),
                           (LOG, "运行日志", "\uE81C"))),
             ("自动化管理", ((SETTINGS, "任务设置", "\uE713"),
-                            (CONFIG, "配置管理", "\uE8B7"),
+                            (CONFIG, "配置管理", "\uE838"),
                             (CONNECT, "账号与连接", "\uE77B"))),
             ("系统", ((VERSION_PAGE, "版本信息", "\uE946"),
                       (PREFS, "偏好设置", "\uE9CE"))),
         ):
-            tk.Label(top, text=group, font=T.f(8), fg=C["nav_group"], bg=C["nav"],
-                     anchor="w").pack(fill=X, padx=20, pady=(12, 4))
+            lbl = tk.Label(top, text=group, font=T.f(9), fg=C["nav_group"],
+                           bg=C["nav"], anchor="w")
+            lbl.pack(fill=X, padx=20, pady=(12, 4))
+            self._group_labels.append(lbl)
             box = tk.Frame(top, bg=C["nav"])
             box.pack(fill=X, padx=12)
+            self._nav_boxes.append(box)
             for key, text, glyph in items:
                 item = W.NavItem(box, text, glyph,
                                  command=lambda k=key: self._show_page(k),
                                  active=(key == HOME),
-                                 width=T.SIDEBAR_W - 24, height=36)
+                                 width=self._sb_w - 24, height=36)
                 item.pack(fill=X, pady=1)
                 self.nav[key] = item
 
         footer = tk.Frame(bar, bg=C["nav"])
         footer.pack(side="bottom", fill=X, padx=12, pady=12)
+        self._footer = footer
 
-        card = W.Panel(footer, radius=9, fill=C["nav_active"],
+        card = W.Panel(footer, radius=T.RADIUS_SMALL, fill=C["nav_active"],
                        stroke=C["nav_line"], bg=C["nav"])
         card.pack(fill=X)
         self.status_card = card
         body = card.body
         head = tk.Frame(body, bg=C["nav_active"])
         head.pack(fill=X, padx=11, pady=(8, 0))
-        tk.Label(head, text="客户端状态", font=T.f(8), fg=C["nav_muted"],
+        tk.Label(head, text="客户端状态", font=T.f(9), fg=C["nav_muted"],
                  bg=C["nav_active"], anchor="w").pack(side=LEFT)
         W.Btn(head, "", lambda: self._refresh_status(), variant="ghost",
               icon="\uE72C", width=22, height=19, pad=3, bg=C["nav_active"],
@@ -641,31 +773,93 @@ class App:
         self.dot.pack(side=LEFT)
         self._draw_dot(C["text3"])
         self.status_var = StringVar(value="正在检查…")
-        tk.Label(line, textvariable=self.status_var, font=T.f(9, True),
+        tk.Label(line, textvariable=self.status_var, font=T.f(10, True),
                  fg=C["on_dark"], bg=C["nav_active"], anchor="w").pack(
             side=LEFT, padx=(6, 0))
         self.status_note = StringVar(value="\u00a0\n\u00a0")
-        tk.Label(body, textvariable=self.status_note, font=T.f(8),
+        tk.Label(body, textvariable=self.status_note, font=T.f(9),
                  fg=C["nav_muted"], bg=C["nav_active"], anchor="w",
                  justify="left", wraplength=160).pack(
             fill=X, padx=11, pady=(3, 2))
         card.fit(extra=8)
 
-        self.version_var = StringVar(value=f"TBE+ v{VERSION}")
-        tk.Label(footer, textvariable=self.version_var, font=T.f(8),
-                 fg=C["nav_group"], bg=C["nav"], anchor="w").pack(
-            fill=X, pady=(8, 0))
-        W.Btn(footer, "切换版本", self._switch_mode, variant="ghost",
-              icon="\uE8AB", width=T.SIDEBAR_W - 24, height=26, size=8,
-              pad=8, bg=C["nav"]).pack(fill=X, pady=(4, 0))
-        W.Btn(footer, "打开目录", self._open_output, variant="ghost",
-              icon="\uE8B7", width=T.SIDEBAR_W - 24, height=26, size=8,
-              pad=8, bg=C["nav"]).pack(fill=X, pady=(2, 0))
+        self.version_var = StringVar(value=f"v{VERSION}")
+        vrow = tk.Frame(footer, bg=C["nav"])
+        vrow.pack(fill=X, pady=(8, 0))
+        self._vrow = vrow
+        tk.Label(vrow, textvariable=self.version_var, font=T.f(8),
+                 fg=C["nav_group"], bg=C["nav"], anchor="w").pack(side=LEFT)
+        W.Btn(vrow, "目录", self._open_output, variant="ghost",
+              icon="\uE838", width=52, height=24, size=7,
+              pad=4, bg=C["nav"]).pack(side=RIGHT)
+        W.Btn(vrow, "切换", self._switch_mode, variant="ghost",
+              icon="\uE8AB", width=52, height=24, size=7,
+              pad=4, bg=C["nav"]).pack(side=RIGHT, padx=(0, 4))
 
         self.main = tk.Frame(shell, bg=C["bg"])
         self.main.pack(side=LEFT, fill=BOTH, expand=True)
         self._build_header()
         self._build_pages()
+
+    def _toast(self, text: str, tone: str = "ok") -> None:
+        try:
+            self.toast.show(text, tone)
+        except Exception:  # noqa: BLE001 - 提示失败不影响主流程
+            pass
+
+    # ------------------------------------------------------------------
+    # 侧栏收起 / 展开
+    # ------------------------------------------------------------------
+    def _toggle_sidebar(self) -> None:
+        self._set_sidebar_collapsed(not self._sb_collapsed)
+
+    def _set_sidebar_collapsed(self, collapsed: bool) -> None:
+        if collapsed == self._sb_collapsed:
+            return
+        self._sb_collapsed = collapsed
+        self._sb_w = T.SIDEBAR_W_COLLAPSED if collapsed else T.SIDEBAR_W
+        W.Tooltip.hide()
+
+        # 标题栏深色区与侧栏同宽
+        if hasattr(self, "_titlebar_dark"):
+            self._titlebar_dark.configure(width=self._sb_w)
+        self.sidebar.configure(width=self._sb_w)
+
+        # 品牌区：收起时只留图标并居中
+        if hasattr(self, "_brand_left") and hasattr(self, "_brand_col"):
+            self._brand_left.pack_configure(padx=(20, 0) if collapsed else (16, 0))
+            if collapsed and self._brand_col.winfo_manager():
+                self._brand_col.pack_forget()
+            elif not collapsed and not self._brand_col.winfo_manager():
+                self._brand_col.pack(side=LEFT, padx=(10, 0))
+
+        # 分组标题 + 导航项
+        for lbl, box in zip(self._group_labels, self._nav_boxes):
+            if collapsed and lbl.winfo_manager():
+                lbl.pack_forget()
+            elif not collapsed and not lbl.winfo_manager():
+                lbl.pack(fill=X, padx=20, pady=(12, 4), before=box)
+            box.pack_configure(padx=8 if collapsed else 12)
+        item_w = self._sb_w - 16 if collapsed else self._sb_w - 24
+        for item in self.nav.values():
+            item.set_collapsed(collapsed)
+            item.set_width(item_w)
+
+        # 底部状态卡与版本行
+        self._footer.pack_configure(padx=8 if collapsed else 12)
+        if collapsed:
+            if self.status_card.winfo_manager():
+                self.status_card.pack_forget()
+            if getattr(self, "_vrow", None) and self._vrow.winfo_manager():
+                self._vrow.pack_forget()
+        else:
+            if not self.status_card.winfo_manager():
+                self.status_card.pack(fill=X)
+            if getattr(self, "_vrow", None) and not self._vrow.winfo_manager():
+                self._vrow.pack(fill=X, pady=(8, 0))
+
+        # 开关图标翻转
+        self.sb_toggle.set_text("", "\uE76C" if collapsed else "\uE76B")
 
     def _draw_dot(self, color: str) -> None:
         self.dot.delete("all")
@@ -681,13 +875,13 @@ class App:
         left = tk.Frame(inner, bg=C["bg"])
         left.pack(side=LEFT)
         self.crumb_var = StringVar(value=PAGE_CRUMBS[HOME])
-        tk.Label(left, textvariable=self.crumb_var, font=T.f(8), fg=C["text3"],
+        tk.Label(left, textvariable=self.crumb_var, font=T.f(9), fg=C["text3"],
                  bg=C["bg"], anchor="w").pack(anchor="w")
         self.title_var = StringVar(value="任务概览")
         self.sub_var = StringVar(value="")
-        tk.Label(left, textvariable=self.title_var, font=T.f(17, True),
+        tk.Label(left, textvariable=self.title_var, font=T.f(19, True),
                  fg=C["text"], bg=C["bg"], anchor="w").pack(anchor="w", pady=(1, 0))
-        tk.Label(left, textvariable=self.sub_var, font=T.f(9), fg=C["text2"],
+        tk.Label(left, textvariable=self.sub_var, font=T.f(10), fg=C["text2"],
                  bg=C["bg"], anchor="w").pack(anchor="w", pady=(2, 0))
 
         right = tk.Frame(inner, bg=C["bg"])
@@ -697,7 +891,7 @@ class App:
         tk.Frame(right, bg=C["stroke"], width=1, height=18).pack(
             side=LEFT, fill=Y, padx=12)
         self.elapsed_var = StringVar(value="")
-        tk.Label(right, textvariable=self.elapsed_var, font=(T.MONO, 9),
+        tk.Label(right, textvariable=self.elapsed_var, font=T.mono(9),
                  fg=C["text2"], bg=C["bg"]).pack(side=LEFT)
         W.Btn(right, "", lambda: self._show_page(SETTINGS), variant="ghost",
               icon="\uE713", width=30, height=28, pad=4, bg=C["bg"]).pack(
@@ -717,16 +911,30 @@ class App:
             frame = tk.Frame(host, bg=C["bg"])
             self.pages[key] = frame
             builder(frame)
-            # 所有页面一次性就位、叠在一起；切换时只 lift()。
-            # 避免每次切页重新 place / 重新布局。
-            frame.place(x=0, y=0, relwidth=1, relheight=1)
+            # 只把当前页 place 到容器里；其余页面保持构建好但不参与几何计算。
+            # 以前 7 个页面全部 relwidth/relheight=1 叠放，改窗口大小时
+            # Tk 会把 7 套页面（约 360 个控件）全部重排一遍——这是拖动缩放
+            # 卡顿的主要来源。隐藏页不 place 就不会被 resize 波及。
 
-    def _show_page(self, key: str, animate: bool = True) -> None:
+    def _show_page(self, key: str, animate: bool = False) -> None:
+        """页面常驻叠放，切换只做 lift()。
+
+        ``animate`` 参数保留以兼容旧调用，但不再做 6px/110ms 的整页位移：
+        切页属于核心界面切换，必须用同一帧直接显示，不为动画牺牲首帧。
+        """
         self.page = key
         target = self.pages.get(key)
-        # 页面常驻叠放，切换只做 lift()，不重新布局 → 无白屏、无卡顿。
         if target is not None:
+            # 只保留当前页参与几何计算；其余 place_forget，避免缩放时连带重排。
+            for name, page in self.pages.items():
+                if page is target:
+                    continue
+                if page.winfo_manager():
+                    page.place_forget()
+            if not target.winfo_manager():
+                target.place(x=0, y=0, relwidth=1, relheight=1)
             target.lift()
+            self._last_page = key
         for name, item in self.nav.items():
             item.set_active(name == key)
         self.title_var.set(PAGE_TITLES[key])
@@ -743,30 +951,66 @@ class App:
     # 自适应
     # ==================================================================
     def _on_root_configure(self, event) -> None:
+        """只在窗口尺寸真的变化时做布局校正。
+
+        最小化/恢复会送来一串 Configure（尺寸没变），旧实现每次都重摆 10 个
+        热区并排一次 120ms 的 compact 任务，导致恢复后界面逐块出现。
+        """
         if event.widget is not self.root:
             return
+        w, h = event.width, event.height
+        if w <= 2 or h <= 2:
+            return                      # 最小化过渡态，保留现有布局
+        if (w, h) == getattr(self, "_root_size", None):
+            return
+        self._root_size = (w, h)
         self._place_grips()
         self._debounce_compact()
 
-    def _on_page_configure(self, _event) -> None:
+    def _on_page_configure(self, event) -> None:
+        """页面高度真的变了才调整紧凑行，且不再用 after_idle 延后一帧。"""
+        h = event.height
+        if h <= 2 or h == getattr(self, "_page_h", None):
+            return
+        self._page_h = h
         self._debounce_compact()
-        self.root.after_idle(self._layout_vertical)
+        self._layout_vertical()
 
     def _layout_vertical(self) -> None:
-        """窗口矮时先保核心：收起「处理进度/运行质量」，把高度留给日志。"""
-        mid = getattr(self, "mid_row", None)
-        logp = getattr(self, "log_panel", None)
-        if mid is None or logp is None:
-            return
+        """窗口矮时先保日志：收起「当前资讯」行、统计卡降高。"""
         host = getattr(self, "page_host", None)
         if host is None:
             return
-        tight = host.winfo_height() < 620
-        managed = bool(mid.winfo_manager())
-        if tight and managed:
-            mid.pack_forget()
-        elif not tight and not managed:
-            mid.pack(fill=X, pady=(10, 0), before=logp)
+        height = host.winfo_height()
+        # 640/690 双阈值：避免在 660 附近来回拖动时反复 pack_forget / pack
+        if self._tight is None:
+            self._tight = height < 660
+        elif self._tight and height > 690:
+            self._tight = False
+        elif not self._tight and height < 640:
+            self._tight = True
+        tight = self._tight
+
+        strip = getattr(self, "sections_strip", None)
+        cur = getattr(self, "cur_row", None)
+        if strip is not None and cur is not None:
+            if tight:
+                if strip.winfo_manager():
+                    strip.pack_forget()
+                if cur.winfo_manager():
+                    cur.pack_forget()
+            else:
+                # 先 pack cur 再 pack strip(before=cur)；反过来会报
+                # "isn't packed" ——缩放时曾因此抛 TclError 中断整个处理器。
+                if not cur.winfo_manager():
+                    cur.pack(fill=X, padx=18, pady=(4, 8))
+                if not strip.winfo_manager():
+                    strip.pack(fill=X, padx=18, pady=(4, 0), before=cur)
+
+        for card in getattr(self, "_cards", ()):
+            want = 96 if tight else 108
+            if int(card["height"]) != want:
+                card.configure(height=want)
 
     def _debounce_compact(self) -> None:
         if self._resize_job:
@@ -774,10 +1018,25 @@ class App:
         self._resize_job = self.root.after(120, self._sync_compact)
 
     def _sync_compact(self) -> None:
+        """按卡片容器实际宽度决定是否紧凑排列。
+
+        恢复瞬间容器宽度可能还是 1（未映射），此时绝不能据此翻转 compact——
+        那会把四张统计卡 grid_forget 再重排，正是"卡片最后才出现"的根因。
+        """
+        self._resize_job = None
         width = self._cards_host.winfo_width()
         if width <= 1:
-            width = self.root.winfo_width() - T.SIDEBAR_W - 2 * T.GAP_L
-        self._apply_compact(width < 4 * 232 + 3 * 12)
+            return                      # 过渡态：保持已有布局，等待下一次尺寸事件
+        if width == getattr(self, "_compact_w", None):
+            return
+        self._compact_w = width
+        threshold = 4 * 232 + 3 * 12
+        # 加 40px 回差，避免在阈值附近来回拖动时反复 grid_forget/重排四张卡
+        if self._compact:
+            compact = width < threshold + 40
+        else:
+            compact = width < threshold - 40
+        self._apply_compact(compact)
 
     def _apply_compact(self, compact: bool) -> None:
         if compact == self._compact:
@@ -823,10 +1082,10 @@ class App:
                    bg: str = C["surface"], pad=(20, 12)) -> tk.Frame:
         row = tk.Frame(body, bg=bg)
         row.pack(fill=X, padx=pad[0], pady=(pad[1], 0))
-        tk.Label(row, text=title, font=T.f(12, True), fg=C["text"],
+        tk.Label(row, text=title, font=T.f(13, True), fg=C["text"],
                  bg=bg, anchor="w").pack(side=LEFT)
         if note:
-            tk.Label(row, text=note, font=T.f(9), fg=C["text3"],
+            tk.Label(row, text=note, font=T.f(10), fg=C["text3"],
                      bg=bg, anchor="w").pack(side=LEFT, padx=10)
         return row
 
@@ -851,86 +1110,98 @@ class App:
         panel.pack_propagate(False)
         self.exec_panel = panel
         body = panel.body
-        head = self._card_head(body, "任务执行", pad=(18, 10))
+        head = self._card_head(body, "任务执行", pad=(18, 12))
+        self.run_state = tk.Label(head, text="● 就绪", font=T.f(9),
+                                  fg=C["text3"], bg=C["surface"], anchor="w")
+        self.run_state.pack(side=LEFT, padx=(10, 0))
         self.stage_var = StringVar(value="")
         tk.Label(head, textvariable=self.stage_var, font=T.f(9), fg=C["text3"],
                  bg=C["surface"]).pack(side=RIGHT)
 
-        # 状态 + 计数
+        # 主指标行：大数字 + 分隔 + 四个次级指标
         mrow = tk.Frame(body, bg=C["surface"])
-        mrow.pack(fill=X, padx=18, pady=(2, 0))
-        self.run_state = tk.Label(mrow, text="● 就绪", font=T.f(9),
-                                  fg=C["text3"], bg=C["surface"], anchor="w")
-        self.run_state.pack(side=LEFT)
-
-        def _metric(label: str, var: StringVar, color: str | None = None) -> None:
-            cell = tk.Frame(mrow, bg=C["surface"])
-            cell.pack(side=LEFT, padx=(20, 0))
-            tk.Label(cell, text=label, font=T.f(8), fg=C["text3"],
-                     bg=C["surface"]).pack(anchor="w")
-            tk.Label(cell, textvariable=var, font=T.f(12, True, T.MONO),
-                     fg=color or C["text"], bg=C["surface"]).pack(anchor="w")
+        mrow.pack(fill=X, padx=18, pady=(4, 0))
 
         self.prog_var = StringVar(value="0 / 0")
         self.pending_var = StringVar(value="0")
         self.ok_var = StringVar(value="0")
         self.fail_var = StringVar(value="0")
         self.run_time_var = StringVar(value="00:00")
-        _metric("已处理 / 总数", self.prog_var)
+
+        num_box = tk.Frame(mrow, bg=C["surface"])
+        num_box.pack(side=LEFT)
+        tk.Label(num_box, textvariable=self.prog_var, font=T.f(23, True, T.MONO),
+                 fg=C["text"], bg=C["surface"], anchor="s").pack(side=LEFT)
+        tk.Label(num_box, text="篇", font=T.f(9), fg=C["text3"],
+                 bg=C["surface"]).pack(side=LEFT, padx=(5, 0), pady=(15, 0))
+
+        tk.Frame(mrow, bg=C["stroke_hi"], width=1, height=32).pack(
+            side=LEFT, fill=Y, padx=18, pady=(6, 2))
+
+        def _metric(label: str, var: StringVar, color: str | None = None) -> None:
+            cell = tk.Frame(mrow, bg=C["surface"])
+            cell.pack(side=LEFT, padx=(0, 22))
+            tk.Label(cell, text=label, font=T.f(9), fg=C["text3"],
+                     bg=C["surface"], anchor="w").pack(anchor="w")
+            tk.Label(cell, textvariable=var, font=T.f(13, True, T.MONO),
+                     fg=color or C["text"], bg=C["surface"],
+                     anchor="w").pack(anchor="w", pady=(2, 0))
+
         _metric("待处理", self.pending_var)
         _metric("成功", self.ok_var, C["ok"])
         _metric("失败", self.fail_var, C["err"])
-        _metric("用时", self.run_time_var)
+        _metric("用时", self.run_time_var, C["text2"])
 
-        # 进度条
+        # 进度条 + 百分比
         prow = tk.Frame(body, bg=C["surface"])
         prow.pack(fill=X, padx=18, pady=(10, 0))
-        self.home_bar = W.Bar(prow, height=6, track=C["surface_hi"])
+        self.home_bar = W.Bar(prow, height=6, track=C["stroke_hi"])
         self.home_bar.pack(side=LEFT, fill=X, expand=True)
         self.prog_note = StringVar(value="等待开始")
-        tk.Label(prow, textvariable=self.prog_note, font=T.f(8),
-                 fg=C["text3"], bg=C["surface"]).pack(side=RIGHT, padx=(10, 0))
+        tk.Label(prow, textvariable=self.prog_note, font=T.f(9),
+                 fg=C["text3"], bg=C["surface"]).pack(side=RIGHT, padx=(12, 0))
 
-        # 操作按钮
+        # 操作按钮（独立一行，窗口变窄也不挤压指标）
         brow = tk.Frame(body, bg=C["surface"])
         brow.pack(fill=X, padx=18, pady=(12, 0))
         self._btn_attach_idle = "准备并接管客户端"
         self._btn_dry_idle = "试运行 · 只看不点赞"
-        self.btn_run = W.Btn(brow, "开始点赞", self._on_run, variant="primary",
-                             icon="\uE768", bold=True, width=124, height=32,
+        self.btn_run = W.Btn(brow, "开始任务", self._on_run, variant="primary",
+                             icon="\uE768", bold=True, width=110, height=34,
                              size=9)
         self.btn_run.pack(side=LEFT)
         self.btn_dry = W.Btn(brow, self._btn_dry_idle, self._on_dry_run,
-                             variant="outline", icon="\uE9CE", height=32,
+                             variant="outline", icon="\uE9CE", height=34,
                              size=9)
         self.btn_dry.pack(side=LEFT, padx=(8, 0))
         self.btn_stop = W.Btn(brow, "停止", self._on_stop, variant="danger",
-                              icon="\uE71A", width=64, height=32, size=9)
+                              icon="\uE71A", width=66, height=34, size=9)
         self.btn_stop.pack(side=LEFT, padx=(8, 0))
         self.btn_stop.set_enabled(False)
         self.btn_attach = W.Btn(brow, self._btn_attach_idle, self._on_prepare,
-                                variant="secondary", icon="\uE72C", height=32,
+                                variant="secondary", icon="\uE72C", height=34,
                                 size=9)
         self.btn_attach.pack(side=LEFT, padx=(8, 0))
 
-        # 五阶段
+        # 五阶段流程
         self.steps = W.Steps(body, ("客户端连接", "获取资讯", "资讯筛选",
-                                    "执行点赞", "结果统计"))
-        self.steps.pack(fill=X, padx=18, pady=(12, 0))
+                                    "执行点赞", "结果统计"), height=56)
+        self.steps.pack(fill=X, padx=18, pady=(14, 0))
 
         self.sections_strip = tk.Frame(body, bg=C["surface"])
-        self.sections_strip.pack(fill=X, padx=18, pady=(2, 0))
+        self.sections_strip.pack(fill=X, padx=18, pady=(4, 0))
 
         cur = tk.Frame(body, bg=C["surface"])
-        cur.pack(fill=X, padx=18, pady=(6, 8))
+        cur.pack(fill=X, padx=18, pady=(4, 8))
+        self.cur_row = cur
         tk.Label(cur, text="\uE7C3", font=T.icon(8), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT)
-        self.current_var = StringVar(value="还没有开始，点「开始点赞」或先「试运行」。")
+        self.current_var = StringVar(value="还没有开始，点「开始任务」或先「试运行」。")
         tk.Label(cur, textvariable=self.current_var, font=T.f(9), fg=C["text2"],
                  bg=C["surface"], anchor="w").pack(side=LEFT, padx=(8, 0),
                                                   fill=X, expand=True)
         self.current_time = StringVar(value="")
-        tk.Label(cur, textvariable=self.current_time, font=(T.MONO, 8),
+        tk.Label(cur, textvariable=self.current_time, font=T.mono(8),
                  fg=C["text3"], bg=C["surface"]).pack(side=RIGHT)
         panel.fit(extra=6)
 
@@ -941,7 +1212,7 @@ class App:
         lb = logp.body
         lhead = self._card_head(lb, "实时日志", pad=(18, 10))
         self.log_subtitle = tk.Label(lhead, text="时间 · 级别 · 来源 · 内容",
-                                     font=T.f(8), fg=C["text3"], bg=C["surface"])
+                                     font=T.f(9), fg=C["text3"], bg=C["surface"])
         self.log_subtitle.pack(side=LEFT, padx=10)
         W.Btn(lhead, "查看全部", lambda: self._show_page(LOG),
               variant="link", icon="\uE76C", height=24, size=8,
@@ -949,7 +1220,7 @@ class App:
         self.pause_chip = W.Switch(lhead, False, command=self._on_pause_toggle,
                                    bg=C["surface"])
         self.pause_chip.pack(side=RIGHT, padx=(0, 10))
-        tk.Label(lhead, text="自动滚动", font=T.f(8), fg=C["text2"],
+        tk.Label(lhead, text="自动滚动", font=T.f(9), fg=C["text2"],
                  bg=C["surface"]).pack(side=RIGHT, padx=(0, 6))
         self.log_search_var = StringVar(value="")
         search = W.entry(lhead, self.log_search_var, width=16, size=8)
@@ -976,7 +1247,7 @@ class App:
                             highlightthickness=0, bd=0)
         colhead.pack(fill=X, padx=(6, 8), pady=(2, 0))
         for text, x in zip(W.EventList.HEADERS, (0,) + W.EventList.TABS):
-            colhead.create_text(x, 9, text=text, font=T.f(8),
+            colhead.create_text(x, 9, text=text, font=T.f(9),
                                 fill=C["text3"], anchor="w")
 
         self.home_log = W.EventList(lb, empty_title="还没有日志",
@@ -984,7 +1255,7 @@ class App:
         self.home_log.pack(fill=BOTH, expand=True, padx=(6, 4), pady=(0, 6))
 
         self.footer_var = StringVar(value="")
-        tk.Label(f, textvariable=self.footer_var, font=T.f(8), fg=C["text3"],
+        tk.Label(f, textvariable=self.footer_var, font=T.f(9), fg=C["text3"],
                  bg=C["bg"], anchor="w").pack(fill=X, pady=(4, 0))
 
     def _log_search_ph(self, box, placeholder: str) -> None:
@@ -1053,17 +1324,21 @@ class App:
         self.log_quick.pack(side=LEFT)
         self.log_quick.choose("all", notify=False)
 
-        colhead = tk.Canvas(body, bg=C["term"], height=18,
+        logbox = tk.Frame(body, bg=C["term"], highlightbackground=C["stroke"],
+                          highlightthickness=1, bd=0)
+        logbox.pack(fill=BOTH, expand=True, padx=18, pady=(4, 14))
+
+        colhead = tk.Canvas(logbox, bg=C["term"], height=20,
                             highlightthickness=0, bd=0)
-        colhead.pack(fill=X, padx=(10, 14), pady=(2, 0))
+        colhead.pack(fill=X, padx=(10, 14), pady=(4, 0))
         for text, x in zip(W.EventList.HEADERS, (0,) + W.EventList.TABS):
-            colhead.create_text(x, 9, text=text, font=T.f(8),
+            colhead.create_text(x, 10, text=text, font=T.f(9),
                                 fill=C["text3"], anchor="w")
 
         self.full_log = W.EventList(
-            body, empty_title="还没有日志",
-            empty_hint="回到概览页点「开始点赞」，这里会记录全过程")
-        self.full_log.pack(fill=BOTH, expand=True, padx=8, pady=(0, 8))
+            logbox, empty_title="还没有日志",
+            empty_hint="回到概览页点「开始任务」，这里会记录全过程")
+        self.full_log.pack(fill=BOTH, expand=True, padx=4, pady=(0, 4))
 
     def _on_log_filter(self, key: str) -> None:
         self.full_log.set_mode(key)
@@ -1073,12 +1348,14 @@ class App:
     def _clear_log(self) -> None:
         self.full_log.clear()
         self.home_log.clear()
+        self._toast("日志已清空")
 
     def _copy_log(self) -> None:
         text = self.full_log.copy_visible()
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.log(f"已复制 {len(text.splitlines())} 行日志到剪贴板")
+        self._toast(f"已复制 {len(text.splitlines())} 行日志")
 
     def _export_log(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1090,6 +1367,7 @@ class App:
         try:
             Path(path).write_text(self.full_log.dump(), encoding="utf-8")
             self.log(f"日志已导出到 {path}")
+            self._toast("日志已导出")
         except OSError as exc:
             messagebox.showwarning("导出失败", str(exc), parent=self.root)
 
@@ -1108,27 +1386,25 @@ class App:
         head = self._card_head(b, "运行配置", "来自 config.json（只读）", pad=(18, 12))
         W.Btn(head, "重新读取配置", self._reload_config, variant="secondary",
               icon="\uE72C", height=26, size=8).pack(side=RIGHT)
-        self.config_var = StringVar(value="")
-        tk.Label(b, textvariable=self.config_var, font=(T.MONO, 9),
-                 fg=C["text2"], bg=C["surface"], justify="left", anchor="w",
-                 wraplength=760).pack(fill=X, padx=18, pady=(4, 12))
+        self.config_list = W.InfoList(b, label_w=96)
+        self.config_list.pack(fill=X, padx=18, pady=(6, 10))
         p.fit(extra=10)
 
         p2 = W.Panel(holder)
         p2.pack(fill=X, pady=(T.GAP_M, 0))
         b2 = p2.body
         self._card_head(b2, "程序目录", "配置、状态与日志产物位置", pad=(18, 12))
-        tk.Label(b2, text=str(APP_DIR), font=(T.MONO, 9), fg=C["text2"],
+        tk.Label(b2, text=str(APP_DIR), font=T.mono(9), fg=C["text2"],
                  bg=C["surface"], anchor="w", justify="left",
                  wraplength=760).pack(fill=X, padx=18, pady=(4, 8))
         W.Btn(b2, "打开目录", self._open_output, variant="ghost",
-              icon="\uE8B7", height=28, size=8).pack(anchor="w", padx=18,
+              icon="\uE838", height=28, size=8).pack(anchor="w", padx=18,
                                                      pady=(0, 12))
         p2.fit(extra=10)
         self.root.after(200, area.refresh)
 
     def _refresh_config_page(self) -> None:
-        if not hasattr(self, "config_var"):
+        if not hasattr(self, "config_list"):
             return
         token = ((self.cfg.news_token or "").strip()
                  or newsapi.remembered_token(APP_DIR / "state.json"))
@@ -1136,15 +1412,15 @@ class App:
             token_text = f"{token[:6]}…{token[-4:]}"
         else:
             token_text = "未设置" if not token else "已设置"
-        self.config_var.set(
-            f"调试端口      {self.cfg.debug_port}\n"
-            f"接口限速      {self.cfg.api_rate}/秒\n"
-            f"并发          {self.cfg.api_concurrency}\n"
-            f"每批篇数      {self.cfg.api_batch_size}\n"
-            f"重启间隔      {self.cfg.restart_every_n_articles} 篇\n"
-            f"新闻站 token  {token_text}\n"
-            f"纯 HTTP 模式  {'开' if self.cfg.http_mode else '关'}"
-        )
+        self.config_list.set_rows([
+            ("调试端口", str(self.cfg.debug_port)),
+            ("接口限速", f"{self.cfg.api_rate}/秒"),
+            ("并发", str(self.cfg.api_concurrency)),
+            ("每批篇数", str(self.cfg.api_batch_size)),
+            ("重启间隔", f"{self.cfg.restart_every_n_articles} 篇"),
+            ("新闻站 token", token_text),
+            ("纯 HTTP 模式", "开" if self.cfg.http_mode else "关"),
+        ])
         if hasattr(self, "config_panel"):
             self.config_panel.fit(extra=10)
 
@@ -1156,22 +1432,20 @@ class App:
         head = self._card_head(b, "版本信息", pad=(18, 12))
         W.Btn(head, "切换版本", self._switch_mode, variant="secondary",
               icon="\uE8AB", height=26, size=8).pack(side=RIGHT)
-        self.version_info_var = StringVar(value="")
-        tk.Label(b, textvariable=self.version_info_var, font=T.f(10),
-                 fg=C["text2"], bg=C["surface"], justify="left",
-                 anchor="w").pack(fill=X, padx=18, pady=(4, 12))
+        self.version_list = W.InfoList(b, label_w=96)
+        self.version_list.pack(fill=X, padx=18, pady=(6, 10))
         p.fit(extra=10)
 
     def _refresh_version_page(self) -> None:
-        if not hasattr(self, "version_info_var"):
+        if not hasattr(self, "version_list"):
             return
         mode = MODES.get(self.mode or "", {})
-        self.version_info_var.set(
-            f"应用版本      TBE+ 自动化中心 v{VERSION}\n"
-            f"当前版本      {mode.get('title', '未选择')}\n"
-            f"板块          {'、'.join(self._mode_boards()) or '—'}\n"
-            f"执行方式      {'纯 HTTP' if self.mode == 'dingtalk' else '客户端会话'}"
-        )
+        self.version_list.set_rows([
+            ("应用版本", f"TBE+ 自动化中心  v{VERSION}"),
+            ("当前版本", mode.get("title", "未选择")),
+            ("板块", "、".join(self._mode_boards()) or "—"),
+            ("执行方式", "纯 HTTP" if self.mode == "dingtalk" else "客户端会话"),
+        ])
         if hasattr(self, "version_panel"):
             self.version_panel.fit(extra=10)
 
@@ -1186,16 +1460,17 @@ class App:
                                       command=self._on_motion_toggle,
                                       bg=C["surface"])
         self.motion_switch.pack(side=LEFT)
-        tk.Label(row, text="减少动态效果", font=T.f(10), fg=C["text"],
+        tk.Label(row, text="减少动态效果", font=T.f(11), fg=C["text"],
                  bg=C["surface"]).pack(side=LEFT, padx=(10, 0))
         tk.Label(b, text="关闭悬停、切换和日志淡入等过渡，功能与任务时序不受影响。",
-                 font=T.f(9), fg=C["text3"], bg=C["surface"],
+                 font=T.f(10), fg=C["text3"], bg=C["surface"],
                  anchor="w").pack(fill=X, padx=18, pady=(0, 12))
         p.fit(extra=10)
 
     def _on_motion_toggle(self) -> None:
         motion.set_enabled(bool(self.motion_switch.get()))
         self.log("已切换动态效果：" + ("开启" if motion.is_enabled() else "关闭"))
+        self._toast("动态效果已" + ("开启" if motion.is_enabled() else "关闭"))
 
     # ==================================================================
     # 页：设置
@@ -1215,12 +1490,12 @@ class App:
         b = p_ver.body
         head = self._card_head(b, "版本", bg=C["surface"], pad=(20, 12))
         self.mode_label = StringVar(value="")
-        tk.Label(head, textvariable=self.mode_label, font=T.f(9),
+        tk.Label(head, textvariable=self.mode_label, font=T.f(10),
                  fg=C["accent_hi"], bg=C["surface"]).pack(side=LEFT, padx=10)
         W.Btn(head, "切换版本", self._switch_mode, variant="secondary",
               icon="\uE8AB", width=104, height=26, size=9).pack(side=RIGHT)
         self.ver_var = StringVar(value=f"TBE+ 自动化中心  v{VERSION}")
-        tk.Label(b, textvariable=self.ver_var, font=(T.MONO, 9), fg=C["text2"],
+        tk.Label(b, textvariable=self.ver_var, font=T.mono(9), fg=C["text2"],
                  bg=C["surface"], anchor="w").pack(fill=X, padx=20,
                                                    pady=(4, 12))
         p_ver.fit(extra=10)
@@ -1233,16 +1508,16 @@ class App:
         b = p_date.body
         head = self._card_head(b, "新闻时间段")
         tk.Label(head, text="只处理这个区间内发布的文章；格式 YYYY-MM-DD，留空表示不限",
-                 font=T.f(9), fg=C["text3"], bg=C["surface"]).pack(side=LEFT, padx=10)
+                 font=T.f(10), fg=C["text3"], bg=C["surface"]).pack(side=LEFT, padx=10)
 
         r1 = tk.Frame(b, bg=C["surface"])
         r1.pack(fill=X, padx=20, pady=(12, 10))
-        tk.Label(r1, text="从", font=T.f(9), fg=C["text2"],
+        tk.Label(r1, text="从", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT)
         self.since_var = StringVar(value="")
         self.since_entry = W.entry(r1, self.since_var, width=12)
         self.since_entry.pack(side=LEFT, padx=(6, 16), ipady=4)
-        tk.Label(r1, text="到", font=T.f(9), fg=C["text2"],
+        tk.Label(r1, text="到", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT)
         self.until_var = StringVar(value=date.today().isoformat())
         self.until_entry = W.entry(r1, self.until_var, width=12)
@@ -1266,7 +1541,7 @@ class App:
         p_board.pack_propagate(False)
         b = p_board.body
         head = self._card_head(b, "板块")
-        tk.Label(head, text="取消勾选 = 本次跳过", font=T.f(9), fg=C["text3"],
+        tk.Label(head, text="取消勾选 = 本次跳过", font=T.f(10), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT, padx=10)
         rowb = tk.Frame(b, bg=C["surface"])
         rowb.pack(fill=X, padx=20, pady=(10, 0))
@@ -1285,24 +1560,24 @@ class App:
         b = p_run.body
         head = self._card_head(b, "运行参数")
         tk.Label(head, text="默认值够用；0 = 不限篇数 / 不重启客户端",
-                 font=T.f(9), fg=C["text3"], bg=C["surface"]).pack(side=LEFT, padx=10)
+                 font=T.f(10), fg=C["text3"], bg=C["surface"]).pack(side=LEFT, padx=10)
 
         r3 = tk.Frame(b, bg=C["surface"])
         r3.pack(fill=X, padx=20, pady=(10, 12))
-        tk.Label(r3, text="每板块最多", font=T.f(9), fg=C["text2"],
+        tk.Label(r3, text="每板块最多", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT)
         self.limit_stepper = W.Stepper(r3, value=0, from_=0, to=999,
                                        command=self._refresh_summary)
         self.limit_stepper.pack(side=LEFT, padx=8)
-        tk.Label(r3, text="篇", font=T.f(9), fg=C["text3"],
+        tk.Label(r3, text="篇", font=T.f(10), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT)
         tk.Frame(r3, bg=C["stroke"], width=1, height=18).pack(side=LEFT, padx=18)
-        tk.Label(r3, text="每", font=T.f(9), fg=C["text2"],
+        tk.Label(r3, text="每", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT)
         self.restart_stepper = W.Stepper(
             r3, value=self.cfg.restart_every_n_articles, from_=0, to=500, step=10)
         self.restart_stepper.pack(side=LEFT, padx=8)
-        tk.Label(r3, text="篇重启客户端", font=T.f(9), fg=C["text3"],
+        tk.Label(r3, text="篇重启客户端", font=T.f(10), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT)
 
         r4 = tk.Frame(b, bg=C["surface"])
@@ -1310,13 +1585,13 @@ class App:
         self.fast_var = BooleanVar(value=not self.cfg.api_read_state)
         self.fast_switch = W.Switch(r4, self.fast_var.get(), self._on_fast_toggle)
         self.fast_switch.pack(side=LEFT)
-        tk.Label(r4, text="快速模式（不查历史状态）", font=T.f(9), fg=C["text2"],
+        tk.Label(r4, text="快速模式（不查历史状态）", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT, padx=(8, 0))
         self.verify_var = BooleanVar(value=self.cfg.api_verify)
         self.verify_switch = W.Switch(r4, self.verify_var.get(),
                                       self._on_verify_toggle)
         self.verify_switch.pack(side=LEFT, padx=(24, 0))
-        tk.Label(r4, text="点赞后复查", font=T.f(9), fg=C["text2"],
+        tk.Label(r4, text="点赞后复查", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT, padx=(8, 0))
         p_run.fit(extra=10)
 
@@ -1327,14 +1602,14 @@ class App:
         p_adv.pack_propagate(False)
         b = p_adv.body
         head = self._card_head(b, "连接信息")
-        tk.Label(head, text="来自 config.json", font=T.f(9), fg=C["text3"],
+        tk.Label(head, text="来自 config.json", font=T.f(10), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT, padx=10)
         W.Btn(head, "重新读取配置", self._reload_config, variant="secondary",
               icon="\uE72C", width=122, height=26, size=9).pack(side=RIGHT)
         W.Btn(head, "打开目录", self._open_output, variant="ghost", width=88,
               height=26, size=9, bg=C["surface"]).pack(side=RIGHT, padx=(0, 8))
         self.adv_var = StringVar(value="")
-        tk.Label(b, textvariable=self.adv_var, font=(T.MONO, 9), fg=C["text2"],
+        tk.Label(b, textvariable=self.adv_var, font=T.mono(9), fg=C["text2"],
                  bg=C["surface"], justify="left", anchor="w").pack(
             fill=X, padx=20, pady=(6, 12))
         p_adv.fit(extra=10)
@@ -1345,13 +1620,13 @@ class App:
         self._setting_cards.append(p_sum)
         p_sum.pack_propagate(False)
         b = p_sum.body
-        tk.Label(b, text="本次计划", font=T.f(11, True), fg=C["text2"],
+        tk.Label(b, text="本次计划", font=T.f(12, True), fg=C["text2"],
                  bg=C["surface_alt"], anchor="w").pack(fill=X, padx=20, pady=(10, 2))
         self.sum_boards = StringVar(value="")
         self.sum_plan = StringVar(value="")
-        tk.Label(b, textvariable=self.sum_boards, font=T.f(9), fg=C["text"],
+        tk.Label(b, textvariable=self.sum_boards, font=T.f(10), fg=C["text"],
                  bg=C["surface_alt"], anchor="w").pack(fill=X, padx=20)
-        tk.Label(b, textvariable=self.sum_plan, font=T.f(9), fg=C["text2"],
+        tk.Label(b, textvariable=self.sum_plan, font=T.f(10), fg=C["text2"],
                  bg=C["surface_alt"], anchor="w").pack(fill=X, padx=20, pady=(3, 0))
         p_sum.fit(extra=10)
 
@@ -1375,7 +1650,7 @@ class App:
         b = p_stat.body
         self._card_head(b, "连接概览", "版本与登录状态", pad=(20, 12))
         grid = tk.Frame(b, bg=C["surface"])
-        grid.pack(fill=X, padx=20, pady=(8, 2))
+        grid.pack(fill=X, padx=20, pady=(6, 2))
         self.connect_vars = {}
         for i, (key, label) in enumerate((
             ("mode", "当前版本"),
@@ -1383,17 +1658,25 @@ class App:
             ("token", "新闻站 token"),
             ("way", "执行方式"),
         )):
-            r, c = divmod(i, 2)
-            cell = tk.Frame(grid, bg=C["surface"])
-            cell.grid(row=r, column=c, sticky="w", padx=(0, 30), pady=5)
-            tk.Label(cell, text=label, font=T.f(8), fg=C["text3"],
-                     bg=C["surface"], width=10, anchor="w").pack(side=LEFT)
+            row = tk.Frame(grid, bg=C["surface"], height=30)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            box = tk.Frame(row, bg=C["surface"], width=96, height=30)
+            box.pack(side=LEFT)
+            box.pack_propagate(False)
+            tk.Label(box, text=label, font=T.f(9), fg=C["text3"],
+                     bg=C["surface"], anchor="w").place(x=0, rely=0.5,
+                                                       anchor="w")
             var = StringVar(value="—")
-            tk.Label(cell, textvariable=var, font=T.f(9), fg=C["text"],
-                     bg=C["surface"], anchor="w").pack(side=LEFT)
+            tk.Label(row, textvariable=var, font=T.f(10), fg=C["text"],
+                     bg=C["surface"], anchor="w").pack(side=LEFT, fill="x",
+                                                      expand=True)
+            if i < 3:
+                tk.Frame(row, bg=C["stroke"], height=1).place(
+                    x=0, rely=1.0, relwidth=1.0, anchor="sw")
             self.connect_vars[key] = var
         tk.Label(b, text="钉钉版只使用新版客户端的 token，绝不启动、也绝不读取旧版 TBe+ 客户端。",
-                 font=T.f(8), fg=C["warn"], bg=C["surface"], anchor="w").pack(
+                 font=T.f(9), fg=C["warn"], bg=C["surface"], anchor="w").pack(
             fill=X, padx=20, pady=(6, 12))
         p_stat.fit(extra=8)
 
@@ -1414,14 +1697,14 @@ class App:
         )):
             row = tk.Frame(steps, bg=C["accent_soft"])
             row.pack(fill=X, pady=3)
-            tk.Label(row, text=str(i + 1), font=T.f(8, True), fg=C["on_dark"],
+            tk.Label(row, text=str(i + 1), font=T.f(9, True), fg=C["on_dark"],
                      bg=C["accent"], width=2).pack(side=LEFT)
-            lab = tk.Label(row, text=text, font=T.f(9), fg=C["text2"],
+            lab = tk.Label(row, text=text, font=T.f(10), fg=C["text2"],
                            bg=C["accent_soft"], anchor="w")
             lab.pack(side=LEFT, padx=(8, 0), fill=X, expand=True)
             self.dt_steps.append(lab)
         self.dt_state_var = StringVar(value="等待准备")
-        tk.Label(b, textvariable=self.dt_state_var, font=T.f(9), fg=C["accent_hi"],
+        tk.Label(b, textvariable=self.dt_state_var, font=T.f(10), fg=C["accent_hi"],
                  bg=C["accent_soft"], anchor="w").pack(fill=X, padx=20, pady=(8, 0))
         brow = tk.Frame(b, bg=C["accent_soft"])
         brow.pack(fill=X, padx=20, pady=(8, 12))
@@ -1442,7 +1725,7 @@ class App:
         b = self.connect_old.body
         self._card_head(b, "老版本 TBe+ 接管", "仅老版本模式使用", pad=(20, 12))
         self.old_state_var = StringVar(value="等待检测")
-        tk.Label(b, textvariable=self.old_state_var, font=T.f(9), fg=C["text2"],
+        tk.Label(b, textvariable=self.old_state_var, font=T.f(10), fg=C["text2"],
                  bg=C["surface"], anchor="w").pack(fill=X, padx=20, pady=(6, 0))
         orow = tk.Frame(b, bg=C["surface"])
         orow.pack(fill=X, padx=20, pady=(10, 12))
@@ -1460,14 +1743,17 @@ class App:
         self.dt_token_var = StringVar(value="")
         mrow = tk.Frame(b, bg=C["surface"])
         mrow.pack(fill=X, padx=20, pady=(8, 4))
-        tk.Label(mrow, text="tbea_art_token", font=T.f(9), fg=C["text2"],
+        tk.Label(mrow, text="tbea_art_token", font=T.f(10), fg=C["text2"],
                  bg=C["surface"]).pack(side=LEFT)
         W.entry(mrow, self.dt_token_var, width=34, size=9).pack(
             side=LEFT, padx=(10, 8), ipady=4)
-        W.Btn(mrow, "保存并校验", self._save_dt_token, variant="primary",
-              height=32, size=9).pack(side=LEFT)
+        self.btn_save_token = W.Btn(mrow, "保存并校验", self._save_dt_token,
+                                    variant="primary", height=32, size=9)
+        self.btn_save_token.pack(side=LEFT)
+        W.Btn(mrow, "从剪贴板粘贴", self._paste_token, variant="secondary",
+              height=32, size=9).pack(side=LEFT, padx=(8, 0))
         self.dt_manual_note = StringVar(value="")
-        tk.Label(b, textvariable=self.dt_manual_note, font=T.f(8), fg=C["text3"],
+        tk.Label(b, textvariable=self.dt_manual_note, font=T.f(9), fg=C["text3"],
                  bg=C["surface"], anchor="w").pack(fill=X, padx=20, pady=(2, 12))
         p_man.fit(extra=8)
 
@@ -1570,8 +1856,12 @@ class App:
         else:
             self.pill.set("空闲", "idle")
             self.stage_var.set("等待登录后重试")
-            self.dt_state_var.set("还没读到 token：请在 e+ 里打开「新闻资讯」后点重试")
-            self.log("准备未完成：请在钉钉版 e+ 里打开「新闻资讯」，程序会在后台自动接管。")
+            self.dt_state_var.set(
+                "没读到有效 token：客户端若显示已登录，请完全退出后重开；"
+                "否则先在客户端重新登录，或手动粘贴 tbea_art_token")
+            self.log("准备未完成：客户端在运行但没拿到有效登录态。")
+            self.log("  · 已登录却失败：完全退出 TBeHome 再重开，让它重新下发 token；")
+            self.log("  · 或到「手动填写 token」粘贴新的 tbea_art_token。")
             self._show_page(CONNECT)
             self._start_dt_watch()
         self._refresh_status()
@@ -1632,19 +1922,47 @@ class App:
         except Exception as exc:  # noqa: BLE001
             messagebox.showinfo("打开目录", str(exc), parent=self.root)
 
+    def _paste_token(self) -> None:
+        """从剪贴板读 token：校验是网络操作，粘贴本身必须立即完成。"""
+        try:
+            text = self.root.clipboard_get().strip()
+        except Exception:  # noqa: BLE001 - 剪贴板为空/不是文本
+            self.dt_manual_note.set("剪贴板里没有文本")
+            return
+        if len(text) > 200:
+            self.dt_manual_note.set("剪贴板内容不像 token（太长）")
+            return
+        self.dt_token_var.set(text)
+        self.dt_manual_note.set("已从剪贴板填入，点「保存并校验」")
+
     def _save_dt_token(self) -> None:
+        """校验放到后台线程：detail 接口平均 2.5 秒，以前会把界面卡死。"""
         token = self.dt_token_var.get().strip()
         if len(token) != 32 or any(c not in "0123456789abcdefABCDEF" for c in token):
             self.dt_manual_note.set("格式不对：应为 32 位十六进制")
             return
-        self.dt_manual_note.set("正在校验…")
-        self.root.update_idletasks()
-        if not dingtalk.token_valid(token.lower()):
-            self.dt_manual_note.set("校验失败：token 无效或已过期")
+        token = token.lower()
+        self.dt_manual_note.set("正在校验…（约 5–10 秒，界面不会卡住）")
+        if hasattr(self, "btn_save_token"):
+            self.btn_save_token.set_enabled(False)
+
+        def work() -> None:
+            ok = dingtalk.token_valid(token)
+            self.ui_queue.put(("token_check", (token, ok)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_token_checked(self, token: str, ok: bool) -> None:
+        if hasattr(self, "btn_save_token"):
+            self.btn_save_token.set_enabled(True)
+        if not ok:
+            self.dt_manual_note.set(
+                "校验失败：token 已过期或无效。请在客户端重新登录后，"
+                "重新复制 tbea_art_token（不是浏览器密码）。")
             return
-        newsapi.remember_token(APP_DIR / "state.json", token.lower(), "手动填写")
-        self.cfg.news_token = token.lower()
-        self._dt_token = token.lower()
+        newsapi.remember_token(APP_DIR / "state.json", token, "手动填写")
+        self.cfg.news_token = token
+        self._dt_token = token
         self.dt_manual_note.set("校验通过，已保存")
         self.dt_state_var.set("已接管 token，可以开始任务")
         self.log("已手动保存并验证 token。")
@@ -1676,6 +1994,7 @@ class App:
             for child in row.winfo_children():
                 child.destroy()
         self.board_chips = {}
+        self._chips_per_row = None      # 胶囊重建后必须重新排布一次
         names = self._mode_boards()
         for name in names:
             self.board_chips[name] = W.Chip(
@@ -1687,10 +2006,15 @@ class App:
     def _layout_board_chips(self, compact: bool) -> None:
         if not getattr(self, "board_chips", None):
             return
+        per_row = 2 if compact else 4
+        # 排布方式没变就直接返回：以前每次 compact 重算都会销毁/重排全部
+        # 胶囊再 panel.fit()（内部 update_idletasks），单次约 180ms。
+        if self._chips_per_row == per_row:
+            return
+        self._chips_per_row = per_row
         for row in (self.chip_row1, self.chip_row2):
             for child in row.winfo_children():
                 child.pack_forget()
-        per_row = 2 if compact else 4
         for i, chip in enumerate(self.board_chips.values()):
             row = self.chip_row1 if i < per_row else self.chip_row2
             chip.pack(in_=row, side=LEFT, padx=(0, 8), pady=2)
@@ -1752,16 +2076,31 @@ class App:
         self.log_queue.put(message)
 
     def _drain(self) -> None:
+        """把后台日志搬到界面：批量写入 + 统计节流。
+
+        以前每行都 append 两次日志控件、再调一次 _recalc（四张统计卡全部
+        重画）。实测 300 行要 8~9 秒，期间窗口完全无响应。现在日志攒成一批
+        一次插入，_recalc 最多每 150ms 触发一次。
+        """
+        batch: list[str] = []
         drained = 0
         while drained < 300:
             try:
                 message = self.log_queue.get_nowait()
             except queue.Empty:
                 break
-            self.home_log.append(message)
-            self.full_log.append(message)
+            batch.append(message)
             self._ingest(message)
             drained += 1
+        if batch:
+            self.home_log.append_many(batch)
+            self.full_log.append_many(batch)
+        if self._stats_dirty:
+            now = time.monotonic()
+            if not self.running or now - self._last_recalc >= 0.15:
+                self._last_recalc = now
+                self._stats_dirty = False
+                self._recalc()
         while True:
             try:
                 kind, payload = self.ui_queue.get_nowait()
@@ -1783,6 +2122,8 @@ class App:
                     self.dt_state_var.set(payload)
             elif kind == "dt_found":
                 self._dt_found(payload)
+            elif kind == "token_check":
+                self._on_token_checked(*payload)
         self.root.after(80, self._drain)
 
     def _refresh_status(self) -> None:
@@ -1933,23 +2274,23 @@ class App:
                     side=LEFT, padx=10)
             box = tk.Frame(host, bg=C["surface"])
             box.pack(side=LEFT)
-            tk.Label(box, text=name, font=T.f(8), fg=C["text3"],
+            tk.Label(box, text=name, font=T.f(9), fg=C["text3"],
                      bg=C["surface"]).pack(side=LEFT)
-            count = tk.Label(box, text="—", font=(T.MONO, 8), fg=C["text2"],
+            count = tk.Label(box, text="—", font=T.mono(8), fg=C["text2"],
                              bg=C["surface"])
             count.pack(side=LEFT, padx=(6, 0))
-            flag = tk.Label(box, text="待处理", font=T.f(8), fg=C["text3"],
+            flag = tk.Label(box, text="待处理", font=T.f(9), fg=C["text3"],
                             bg=C["surface"])
             flag.pack(side=LEFT, padx=(6, 0))
             self.sections[name] = {
                 "row": box, "count": count, "flag": flag,
                 "total": 0, "last": 0,
                 "c": {"liked": 0, "already": 0, "dry": 0,
-                      "unclear": 0, "failed": 0},
+                      "unclear": 0, "failed": 0, "auth": 0},
             }
         if not names:
             tk.Label(host, text="没有勾选任何板块，请到「任务设置」里勾选。",
-                     font=T.f(8), fg=C["text3"], bg=C["surface"]).pack(
+                     font=T.f(9), fg=C["text3"], bg=C["surface"]).pack(
                 side=LEFT)
         if getattr(self, "exec_panel", None):
             self.exec_panel.fit(extra=12)
@@ -1961,27 +2302,30 @@ class App:
             return
         box = tk.Frame(host, bg=C["surface"])
         box.pack(side=LEFT, padx=(0, 10))
-        tk.Label(box, text=name, font=T.f(8), fg=C["text3"],
+        tk.Label(box, text=name, font=T.f(9), fg=C["text3"],
                  bg=C["surface"]).pack(side=LEFT)
-        count = tk.Label(box, text="—", font=(T.MONO, 8), fg=C["text2"],
+        count = tk.Label(box, text="—", font=T.mono(8), fg=C["text2"],
                          bg=C["surface"])
         count.pack(side=LEFT, padx=(6, 0))
-        flag = tk.Label(box, text="待处理", font=T.f(8), fg=C["text3"],
+        flag = tk.Label(box, text="待处理", font=T.f(9), fg=C["text3"],
                         bg=C["surface"])
         flag.pack(side=LEFT, padx=(6, 0))
         self.sections[name] = {
             "row": box, "count": count, "flag": flag,
             "total": 0, "last": 0,
-            "c": {"liked": 0, "already": 0, "dry": 0, "unclear": 0, "failed": 0},
+            "c": {"liked": 0, "already": 0, "dry": 0,
+                  "unclear": 0, "failed": 0, "auth": 0},
         }
 
     def _fit_sections_panel(self) -> None:
         pass
 
     def _recalc(self) -> None:
+        self._stats_dirty = False
         total = sum(s["total"] for s in self.sections.values())
         done = sum(s["last"] for s in self.sections.values())
-        agg = {"liked": 0, "already": 0, "dry": 0, "unclear": 0, "failed": 0}
+        agg = {"liked": 0, "already": 0, "dry": 0,
+               "unclear": 0, "failed": 0, "auth": 0}
         for sec in self.sections.values():
             for k in agg:
                 agg[k] += sec["c"][k]
@@ -1990,10 +2334,10 @@ class App:
         self.home_bar.set(frac)
         if total:
             pct = done * 100 // total
-            self.prog_var.set(f"{done} / {total} 篇")
+            self.prog_var.set(f"{done} / {total}")
             self.prog_note.set(f"{pct}%")
         else:
-            self.prog_var.set(f"0 / 0 篇")
+            self.prog_var.set("0 / 0")
             self.prog_note.set("等待开始" if not self.running else "正在统计")
 
         pending = max(total - done, 0)
@@ -2014,9 +2358,14 @@ class App:
             "已赞过，自动跳过" if agg["already"] else "",
             accent=C["ok"],
         )
+        fail_note = "可重跑补齐" if agg["failed"] else ""
+        if agg["auth"]:
+            # token 过期不是"这几篇点不上"，而是一整批都没法跑，单独说清楚
+            fail_note = (f"{fail_note} · " if fail_note else "") + \
+                f"登录失效 {agg['auth']} 篇"
         self.card_failed.set(
             agg["failed"],
-            "可重跑补齐" if agg["failed"] else "",
+            fail_note,
             accent=C["err"],
         )
         if hasattr(self, "pending_var"):
@@ -2096,7 +2445,7 @@ class App:
         s = line.strip()
         if "时间段筛选" in s:
             self._filter_seen = True
-            self._recalc()
+            self._stats_dirty = True
             return
         m = re.match(r"^板块：(.+)$", s) or re.match(r"^板块（会话）：(.+)$", s)
         if m:
@@ -2111,7 +2460,7 @@ class App:
         m = re.match(r"^列表里共 (\d+) 篇", s)
         if m and self.cur_section in self.sections:
             self.sections[self.cur_section]["total"] = int(m.group(1))
-            self._recalc()
+            self._stats_dirty = True
             return
 
         m = re.match(r"^\[(\d+)/(\d+)\]\s+(.+)$", s)
@@ -2141,13 +2490,13 @@ class App:
             sec["flag"].configure(text="处理中", fg=tones.get(kind, C["text3"]))
             if title:
                 self.current_var.set(title[:52] + ("…" if len(title) > 52 else ""))
-            self._recalc()
+            self._stats_dirty = True
             return
 
         if s.startswith("本板块小结") and self.cur_section in self.sections:
             sec = self.sections[self.cur_section]
             sec["flag"].configure(text="已完成", fg=C["ok"])
-            self._recalc()
+            self._stats_dirty = True
             return
 
         if "已手动停止" in s:
@@ -2169,6 +2518,7 @@ class App:
         for button in (self.btn_attach, self.btn_dry, self.btn_run):
             button.set_enabled(not busy)
         self.btn_stop.set_enabled(busy)
+        self.btn_run.set_loading(busy)
 
     def _reset_progress(self) -> None:
         self.cur_section = None
@@ -2378,8 +2728,19 @@ class App:
                 self._status_event.wait(timeout=40)
                 port = self._client_port
             if port is None:
+                # 有缓存 token 却连不上，只有一个原因：服务端判它过期了。
+                # 以前这里只写日志然后 return，_finish 会显示"已完成"，
+                # 用户看到的就是"什么都没做"——必须明确失败。
+                if newsapi.remembered_token(APP_DIR / "state.json"):
+                    self._last_error = (
+                        "新闻站 token 已过期（服务端返回登录超时）。"
+                        "请到「账号与连接」重新登录客户端，或手动粘贴新的 tbea_art_token。")
+                else:
+                    self._last_error = (
+                        "没有可用的新闻站 token，也没有接管客户端。"
+                        "请先接管客户端，或在「账号与连接」手动填写 token。")
                 self.log(
-                    "既没有新闻站 token，也没接管客户端。\n"
+                    "既没有可用的新闻站 token，也没接管客户端。\n"
                     "  想免客户端运行：双击 命令行.bat 执行 "
                     "python cli.py --token <tbea_art_token>\n"
                     "  或者先点「准备并接管客户端」。")
@@ -2430,6 +2791,26 @@ class App:
 
 
 def _enable_dpi_awareness() -> None:
+    """开启 Per-Monitor V2 DPI 感知。
+
+    原来是 SetProcessDpiAwareness(1)（System DPI Aware）：把窗口拖到不同缩放的
+    显示器上时，Windows 会把整窗位图拉伸，字和边框立刻发虚。PMv2 让窗口按目标
+    显示器的 DPI 重新布局，不经过位图缩放。
+
+    逐级回退：PMv2 → Per-Monitor → System，任何一步失败都不影响启动。
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:  # noqa: BLE001
+        pass
     try:
         import ctypes
 

@@ -28,6 +28,7 @@ from .config import APP_DIR, Config
 from .newsapi import (
     NewsApi,
     NewsApiError,
+    NewsAuthError,
     remembered_token,
     remember_token,
     scan_token_in_memory,
@@ -157,6 +158,8 @@ class LikeEngine:
         self.http: Optional[NewsApi] = None
         self._http_checked = False
         self._token_source = ""
+        # token 在本次运行里被服务端判定过期：后续板块不再回退到页面模式硬跑
+        self._auth_expired = False
 
     # ------------------------------------------------------------------
     async def ensure_http(self) -> bool:
@@ -177,13 +180,21 @@ class LikeEngine:
 
         for token, source in candidates:
             api = NewsApi(token, self.cfg.api_base, timeout=self.cfg.api_request_timeout)
-            if await asyncio.to_thread(api.check):
+            state = await asyncio.to_thread(api.check_login)
+            if state == "ok":
                 self.http = api
                 self._token_source = source
                 remember_token(state_path, token, source)
                 self.log(f"  认证：纯 HTTP 模式（token 来自 {source}），不需要客户端在线")
                 return True
-            self.log(f"  {source} 里的 token 已失效，继续找…")
+            # check_login 打的是需要登录的接口，所以 "expired" 能确定是
+            # token 过期了，而不是"网络不通"。原来用公开的列表接口校验，
+            # 过期 token 也能过，于是它被一路带进点赞环节，整批全军覆没
+            # 还被误判成服务端限流。
+            if state == "expired":
+                self.log(f"  {source} 里的 token 已失效（服务端回「登录超时」），继续找…")
+            else:
+                self.log(f"  {source} 里的 token 暂时校验不了（网络或服务端不稳），继续找…")
 
         # 从已登录客户端进程内存里找。钉钉版只读 TBeHome，绝不读旧版 TBe。
         images = ("TBeHome.exe",) if (self.cfg.dingtalk_news and not self.cfg.portal_cards) else (
@@ -1917,6 +1928,8 @@ class LikeEngine:
             return "点赞失败"
         if status == "read-failed":
             return "读状态失败"
+        if status == "auth-expired":
+            return "登录失效"
         return status or "unknown"
 
     @staticmethod
@@ -1928,6 +1941,9 @@ class LikeEngine:
             return f"{label}(赞数 {after})"
         if row.get("status") == "dry-run" and count is not None:
             return f"{label}(赞数 {count})"
+        why = row.get("why")
+        if row.get("status") == "like-failed" and why:
+            return f"{label}（{why}）"
         return label
 
     async def _api_batch_http(self, ids: List[str], do_like: bool) -> List[Dict[str, Any]]:
@@ -1941,6 +1957,9 @@ class LikeEngine:
             async with sem:
                 try:
                     data = await asyncio.to_thread(api.detail, aid)
+                except NewsAuthError:
+                    # 登录态没了：这一批全都点不上，直接报出去，别当"读失败"重试
+                    return {"id": aid, "auth": True}
                 except (NewsApiError, ValueError):
                     return {"id": aid, "bad": True}
             return {
@@ -1949,12 +1968,15 @@ class LikeEngine:
                 "count": data.get("digg_count"),
             }
 
-        async def like_one(aid: str) -> bool:
+        async def like_one(aid: str) -> Dict[str, Any]:
             async with sem:
                 try:
-                    return await asyncio.to_thread(api.add_digg, aid)
-                except (NewsApiError, ValueError):
-                    return False
+                    ok, why = await asyncio.to_thread(api.add_digg_detail, aid)
+                except NewsAuthError:
+                    return {"ok": False, "auth": True}
+                except (NewsApiError, ValueError) as exc:
+                    return {"ok": False, "why": f"请求异常：{exc}"}
+            return {"ok": bool(ok), "why": why}
 
         out: List[Dict[str, Any]] = []
         todo: List[Dict[str, Any]] = [{"id": aid, "count": None} for aid in ids]
@@ -1962,7 +1984,12 @@ class LikeEngine:
 
         if self.cfg.api_read_state:
             states = await asyncio.gather(*(read_one(s["id"]) for s in todo))
-            missed = [i for i, s in enumerate(states) if s.get("bad")]
+            # 登录态失效时不必再补读——补读也一样会失败
+            missed = [
+                i
+                for i, s in enumerate(states)
+                if s.get("bad") and not s.get("auth")
+            ]
             if missed:
                 again = await asyncio.gather(
                     *(read_one(todo[i]["id"]) for i in missed)
@@ -1971,7 +1998,9 @@ class LikeEngine:
                     states[i] = again[k]
             kept = []
             for i, s in enumerate(states):
-                if s.get("bad"):
+                if s.get("auth"):
+                    out.append({"id": todo[i]["id"], "status": "auth-expired"})
+                elif s.get("bad"):
                     blind.append(todo[i])
                 elif s.get("liked"):
                     out.append({"id": todo[i]["id"], "status": "already-liked"})
@@ -1988,11 +2017,14 @@ class LikeEngine:
             else:
                 acted = await asyncio.gather(*(like_one(s["id"]) for s in todo))
                 done = []
-                for item, ok in zip(todo, acted):
-                    if ok:
+                for item, res in zip(todo, acted):
+                    if res.get("ok"):
                         done.append(item)
+                    elif res.get("auth"):
+                        out.append({"id": item["id"], "status": "auth-expired"})
                     else:
-                        out.append({"id": item["id"], "status": "like-failed"})
+                        out.append({"id": item["id"], "status": "like-failed",
+                                    "why": res.get("why", "")})
                 if self.cfg.api_verify and done:
                     fresh = await asyncio.gather(*(read_one(s["id"]) for s in done))
                     for item, f in zip(done, fresh):
@@ -2012,13 +2044,15 @@ class LikeEngine:
                 out.extend({"id": s["id"], "status": "read-failed"} for s in blind)
             else:
                 acted = await asyncio.gather(*(like_one(s["id"]) for s in blind))
-                for item, ok in zip(blind, acted):
-                    out.append(
-                        {
-                            "id": item["id"],
-                            "status": "digg-sent" if ok else "like-failed",
-                        }
-                    )
+                for item, res in zip(blind, acted):
+                    if res.get("ok"):
+                        status = "digg-sent"
+                    elif res.get("auth"):
+                        status = "auth-expired"
+                    else:
+                        status = "like-failed"
+                    out.append({"id": item["id"], "status": status,
+                                "why": res.get("why", "")})
         return out
 
     async def process_articles_via_api(
@@ -2071,6 +2105,8 @@ class LikeEngine:
         pending = list(range(len(plan)))
         rounds = 1 + max(0, self.cfg.api_like_rounds)
         stopped = False
+        # token 过期时置位：这时重试和降速都没意义，直接收摊
+        auth_expired = False
 
         # 起始速度用配置里的 api_rate；一旦撞上服务端配额就自动降速，
         # 免得后面每一批都白撞一次（翻页请求也占同一份额度，所以不能按
@@ -2078,7 +2114,7 @@ class LikeEngine:
         rate = max(0.0, self.cfg.api_rate)
 
         for round_no in range(1, rounds + 1):
-            if not pending or stopped:
+            if not pending or stopped or auth_expired:
                 break
             if round_no > 1:
                 # 服务端限流是按时间窗算的，立刻重试只会撞回同一个窗口
@@ -2132,6 +2168,7 @@ class LikeEngine:
 
                 by_id = {r.get("id"): r for r in rows if isinstance(r, dict)}
                 failed_here: Dict[str, int] = {}
+                auth_failed = 0
                 for aid, item in chunk:
                     row = by_id.get(aid)
                     # 判断成败要看接口回来的**原始状态**，不能拿展示用的文字去比：
@@ -2152,10 +2189,54 @@ class LikeEngine:
                             f"{item.get('title', '')[:30]}"
                         )
                     else:
+                        if raw == "auth-expired":
+                            # 登录失效不能进 pending 重试（重试必然还是 -1），
+                            # 但必须计数并写一行日志——否则界面会以为
+                            # "没有可处理的文章"，用户看到的就是"什么都没发生"。
+                            auth_failed += 1
+                            done_ids[aid] = raw
+                            day = item.get("date")
+                            stamp = f"{day:%m-%d} " if day else "      "
+                            self.log(
+                                f"  [{len(done_ids)}/{len(plan)}] {stamp}"
+                                f"{'登录失效':<24} {item.get('title', '')[:30]}"
+                            )
+                            continue
                         pending.append(index_of[aid])
                         failed_here[status] = failed_here.get(status, 0) + 1
+
+                if auth_failed:
+                    # 登录态没了：再试几轮也是白试（每轮都退化成"点赞失败"，
+                    # 还把速度一路降到 0.6/秒，纯属浪费时间和额度）。
+                    # 标记整次运行已失效，调用方据此终止，不再逐篇跑页面模式。
+                    self._auth_expired = True
+                    self.log(
+                        f"  ⚠ 新闻站登录态已失效（{auth_failed} 篇返回「登录超时」）"
+                    )
+                    self.log(
+                        "    token 过期了，不是服务端限流。请重新获取 token 后再跑："
+                    )
+                    self.log(
+                        "    · 客户端已登录的话，先完全退出 TBe+ 再重开，"
+                        "让它重新下发 token；"
+                    )
+                    self.log(
+                        "    · 或在「账号与连接」里手动填入新的 tbea_art_token。"
+                    )
+                    auth_expired = True
+                    # 剩下的批次也别再发了——整批都会是同样的结果
+                    pending.extend(this_round[start + size :])
+                    break
+
                 if failed_here:
                     self.log(f"  这一批有 {sum(failed_here.values())} 篇没成功：{failed_here}")
+                    reasons = sorted({
+                        str(r.get("why")) for r in rows
+                        if isinstance(r, dict) and r.get("why")
+                    })
+                    if reasons:
+                        # 别再让用户只看到"点赞失败"却不知道服务端为什么拒绝
+                        self.log("    失败原因：" + "；".join(reasons[:3]))
                     if rate > 0:
                         rate = max(0.6, rate * 0.7)
                         self.log(f"  像是撞到服务端配额了，把发请求的速度降到 {rate:.2f}/秒")
@@ -2176,6 +2257,18 @@ class LikeEngine:
         if stopped:
             # 手动停止：剩下的交给调用方不合适，直接报剩余
             return [item_of[order[j]] for j in range(len(order)) if order[j] not in done_ids]
+        if auth_expired:
+            # token 失效：接口这条路走不通了，把没处理的交回给调用方
+            # （它会用打开文章的方式兜底，走客户端自己的登录态）。
+            result.api_failed = len(failed)
+            remaining = [
+                item_of[order[j]] for j in range(len(order)) if order[j] not in done_ids
+            ]
+            self.log(
+                f"  接口模式：成功 {len(done_ids)}/{len(order)} 篇，"
+                f"剩 {len(remaining)} 篇改用打开文章的方式"
+            )
+            return remaining
         if failed:
             result.api_failed = len(failed)
             self.log(
@@ -2311,6 +2404,14 @@ class LikeEngine:
         # 接口模式：登录之后直接调新闻站接口，不开文章页面、不产生僵尸页面
         if self.cfg.api_mode:
             left = await self.process_articles_via_api(articles, result)
+            if self._auth_expired:
+                # token 失效不是"这几篇失败"，是整批都做不了。
+                # 继续逐篇跑页面模式只会刷出几百条失败、并把界面拖慢。
+                result.error = ("新闻站 token 已过期（服务端返回登录超时）。"
+                                "请重新登录客户端或粘贴新的 tbea_art_token 后重跑。")
+                self.log(f"  本板块小结：{_fmt(result.stats)}")
+                self.log("  token 已失效，终止本板块，不再逐篇尝试页面模式。")
+                return result
             if left is not None and not left:
                 self.log(f"  本板块小结：{_fmt(result.stats)}")
                 return result
@@ -2416,6 +2517,12 @@ class LikeEngine:
 
         if self.cfg.api_mode:
             left = await self.process_articles_via_api(articles, result)
+            if self._auth_expired:
+                result.error = ("新闻站 token 已过期（服务端返回登录超时）。"
+                                "请重新登录客户端或粘贴新的 tbea_art_token 后重跑。")
+                self.log(f"  本板块小结：{_fmt(result.stats)}")
+                self.log("  token 已失效，终止本板块。")
+                return result
             if left is not None and not left:
                 self.log(f"  本板块小结：{_fmt(result.stats)}")
                 return result
@@ -2443,6 +2550,7 @@ class LikeEngine:
         """跑完选定的板块。channels=None 表示全部板块都跑。"""
         results: List[SectionResult] = []
         selected = set(channels) if channels else None
+        self._auth_expired = False
 
         # 有 token 就完全不需要客户端：不预热、不清理标签页
         http_ready = await self.ensure_http()
@@ -2455,7 +2563,7 @@ class LikeEngine:
             await self.warm_up_login()
 
         for card in self.cfg.portal_cards:
-            if self._stop():
+            if self._stop() or self._auth_expired:
                 break
             if selected and card not in selected:
                 continue
@@ -2466,11 +2574,13 @@ class LikeEngine:
         if (
             self.cfg.dingtalk_news
             and not self._stop()
+            and not self._auth_expired
             and (not selected or dt_name in selected)
         ):
             results.append(await self.run_section(dt_name, limit, code=""))
 
-        if self.cfg.session_channel and not self.cfg.skip_session_by_default:
+        if (self.cfg.session_channel and not self.cfg.skip_session_by_default
+                and not self._auth_expired):
             from . import client as client_mod
 
             if http_ready and client_mod.resolve_debug_port(self.cfg.debug_port) is None:
@@ -2509,6 +2619,7 @@ _STATUS_LABEL = {
     "no-change": "没看到状态变化",
     "no-webview": "没有可用页面",
     "need-login": "登录超时",
+    "auth-expired": "登录失效",
     "open-failed": "打不开列表页",
     "session-empty": "会话里没取到文章",
     "unknown": "未知结果",
@@ -2627,4 +2738,9 @@ def summarize(results: List[SectionResult]) -> str:
         lines.append("")
         lines.append("⚠ 文章页提示「登录超时，请重新登录」，说明 TBe+ 的新闻模块当前没登录。")
         lines.append("  请打开 TBe+ 客户端确认能正常看新闻，必要时重新登录，然后重跑本程序。")
+    if any("auth-expired" in r.stats for r in results):
+        lines.append("")
+        lines.append("⚠ 新闻站接口返回「登录超时」——token 已过期，不是服务端限流。")
+        lines.append("  重新获取 token 后再跑：完全退出 TBe+ 再重开（让它重新下发 token），")
+        lines.append("  或在「账号与连接」里手动填入新的 tbea_art_token。")
     return "\n".join(lines)

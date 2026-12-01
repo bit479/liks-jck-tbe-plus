@@ -34,9 +34,10 @@ from .theme import C
 # 逐条明细里出现的状态词（用来把"状态"和"标题"分成两种颜色）
 DETAIL_LABELS = (
     "点赞已受理待复查", "新点赞", "已确认点赞", "原本已点赞", "待点赞",
-    "点赞失败", "读状态失败", "没看到状态变化",
+    "点赞失败", "读状态失败", "没看到状态变化", "登录失效",
     "liked", "digg-sent", "already-liked", "dry-run", "like-unconfirmed",
     "digg-unconfirmed", "like-failed", "read-failed", "no-change", "need-login",
+    "auth-expired",
 )
 
 _font_cache: dict = {}
@@ -51,21 +52,42 @@ def measure(spec: tuple, text: str) -> int:
     return fnt.measure(text)
 
 
+def on_size_change(redraw) -> Callable:
+    """把 ``<Configure>`` 收敛成「尺寸真的变了才重绘」。
+
+    Windows 最小化恢复时，Tk 会给每个控件补发一次尺寸未变的 Configure；
+    自绘 Canvas 的处理器是 ``delete('all')`` + 重建几十个 canvas item，
+    二十多个控件串起来就是肉眼可见的"逐块出现"。Tk 自己的 expose 重绘
+    会照常走显示列表，不需要我们重建 item，所以这里直接跳过即可。
+    """
+    last: list[tuple[int, int] | None] = [None]
+
+    def handler(event) -> None:
+        size = (event.width, event.height)
+        if size == last[0]:
+            return
+        last[0] = size
+        redraw()
+
+    return handler
+
+
 # ---------------------------------------------------------------- 形状
 def round_rect(canvas: tk.Canvas, x1, y1, x2, y2, r, **kw):
     """在画布上画圆角矩形。
 
-    Tk Canvas 没有抗锯齿，能做的是两件事：
-    1. 圆弧切得足够细（每角 18 段，原来 6 段）；
-    2. 1px 边框不用 Tk 的 ``outline``（那是最"毛"的 1px 线算法），改成
-       "外扩 1px 的实心多边形打底 + 内层填充"叠出边框，边缘干净很多。
-    真正的 AA 仍需要位图或系统级圆角。
+    Tk Canvas 没有抗锯齿，能做的是三件事：
+    1. 圆弧切得足够细（每角 28 段），把台阶压到 1 像素以内；
+    2. 顶点对齐到 0.5 网格，避免同一圆角在不同位置出现粗细不一；
+    3. 1px 边框不用 Tk 的 ``outline``（那是最"毛"的 1px 线算法），改成
+       "外扩 1px 的实心多边形打底 + 内层填充"叠出边框。
+    真正的 AA 仍需要位图或系统级圆角，这是 Tk 的硬限制。
     """
     r = max(0.0, min(float(r), (x2 - x1) / 2, (y2 - y1) / 2))
 
     def _pts(a, b, c, d, rad):
         out: list[float] = []
-        steps = 18
+        steps = 28
         for cx, cy, start in (
             (c - rad, b + rad, -90),
             (c - rad, d - rad, 0),
@@ -130,7 +152,12 @@ class Panel(tk.Canvas):
         self._stroke = stroke
         self._inset = inset
         self.body = tk.Frame(self, bg=fill, highlightthickness=0, bd=0)
-        self.bind("<Configure>", self._redraw)
+        # 让 pack 负责内容区尺寸：以前每次 <Configure> 都 body.place(width/height)，
+        # 缩放时相当于强制整块面板（几十个子控件）重排一次，实测是窗口拖动
+        # 卡顿的最大单点开销。pack 由 Tk 在正常布局流程里完成，快得多。
+        self.body.pack(fill=BOTH, expand=True,
+                       padx=self._inset, pady=self._inset)
+        self.bind("<Configure>", on_size_change(self._redraw))
 
     def fit(self, extra: int = 0) -> None:
         """按内容高度把自己撑到刚好——卡片高度不写死数字，改文案不会挤破。
@@ -173,8 +200,7 @@ class Panel(tk.Canvas):
             fill=self._fill, outline=self._stroke, width=1, tags="bgshape",
         )
         self.tag_lower("bgshape")
-        i = self._inset
-        self.body.place(x=i, y=i, width=w - 2 * i, height=h - 2 * i)
+        # body 由 pack 管理，缩放手边只重画圆角底，不再触发子控件整体重排。
 
 
 # ---------------------------------------------------------------- 按钮
@@ -220,6 +246,11 @@ class Btn(tk.Canvas):
         self._radius = radius
         self._variant = variant
         self._state = "normal"
+        self._loading = False
+        self._loading_job = None
+        self._loading_base = text
+        self._loading_icon = icon
+        self._loading_dots = 0
         self._hover = False
         self._pressed = False
         self._hover_mix = 0.0
@@ -266,6 +297,34 @@ class Btn(tk.Canvas):
         self._cw = self._natural_width()
         self.configure(width=self._cw)
         self._draw()
+
+    def set_loading(self, on: bool) -> None:
+        """执行中的轻量反馈：文字后循环追加点，不改变按钮宽度。"""
+        if on == self._loading:
+            return
+        if on:
+            self._loading = True
+            self._loading_base = self._text
+            self._loading_icon = self._icon
+            self._loading_dots = 0
+            self._tick_loading()
+        else:
+            self._loading = False
+            if self._loading_job:
+                try:
+                    self.after_cancel(self._loading_job)
+                except tk.TclError:
+                    pass
+                self._loading_job = None
+            self.set_text(self._loading_base, self._loading_icon)
+
+    def _tick_loading(self) -> None:
+        if not self._loading:
+            return
+        self._loading_dots = (self._loading_dots + 1) % 4
+        self._text = self._loading_base + "." * self._loading_dots
+        self._draw()
+        self._loading_job = self.after(320, self._tick_loading)
 
     def set_enabled(self, enabled: bool) -> None:
         self._state = "normal" if enabled else "disabled"
@@ -373,7 +432,10 @@ class Btn(tk.Canvas):
 
 # ---------------------------------------------------------------- 指标卡
 class StatCard(tk.Canvas):
-    """指标卡：小标题 + 大数字 + 右侧说明。宽度随容器拉伸。"""
+    """指标卡：语义图标 + 标题 + 大数字 + 单位 + 辅助说明。
+
+    数字是视觉中心，单位与说明弱化；无数据时显示 0，不用横线占位。
+    """
 
     def __init__(
         self,
@@ -384,7 +446,7 @@ class StatCard(tk.Canvas):
         unit: str = "篇",
         note: str = "等待运行",
     ):
-        super().__init__(master, width=10, height=92, bg=C["bg"],
+        super().__init__(master, width=10, height=108, bg=C["bg"],
                          highlightthickness=0, bd=0)
         self._title = title
         self._accent = accent
@@ -399,11 +461,12 @@ class StatCard(tk.Canvas):
         self._last_pulse = 0.0
         self._hover_anim = None
         self._pulse_anim = None
-        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Configure>", on_size_change(self._draw))
         self.bind("<Enter>", lambda _e: self._set_hover(True))
         self.bind("<Leave>", lambda _e: self._set_hover(False))
         self.bind("<Destroy>", self._on_destroy)
-        self.after(30, self._draw)
+        # 不再 after(30, _draw)： Configure 绑定会在卡片就位时画一次即可，
+        # 延后绘制会让四张卡比标题栏/侧栏晚一帧出现。
 
     def _on_destroy(self, _e) -> None:
         for anim in (self._hover_anim, self._pulse_anim):
@@ -449,7 +512,7 @@ class StatCard(tk.Canvas):
         changed = value != self._value
         self._value = value
         if total is not None:
-            self._total = int(total)
+            self._total = int(total) or None
         if note is not None:
             self._note = note
         if accent:
@@ -474,38 +537,40 @@ class StatCard(tk.Canvas):
             return
         self.delete("all")
         hover = self._hover_mix
-        border = blend(C["stroke"], C["accent"], 0.22 * hover)
-        fill = blend(C["surface"], C["surface_hover"], 0.16 * hover)
+        fill = blend(C["surface"], C["card_hover"], hover)
+        border = blend(C["stroke"], C["accent"], 0.30 * hover)
         round_rect(self, 1, 1, w - 1, h - 1, T.RADIUS_CARD,
                    fill=fill, outline=border, width=1)
 
-        # 标题行：语义小圆点 + 小标题 + 右侧辅助说明，不抢数字
-        self.create_oval(19, 20, 25, 26, fill=self._accent, outline="")
-        self.create_text(31, 23, text=self._title, font=T.f(9),
-                         fill=C["text3"], anchor="w")
+        # 标题行：语义色竖条 + 标题 + 右侧说明（不用字体图标，避免码位缺失）
+        round_rect(self, 16, 13, 19, 26, 1.5,
+                   fill=self._accent, outline="", width=0)
+        self.create_text(27, 19, text=self._title, font=T.f(9),
+                         fill=C["text2"], anchor="w")
         if self._note:
             title_w = measure(T.f(9), self._title)
-            note_w = measure(T.f(9), self._note)
-            if 31 + title_w + 16 + note_w + 18 <= w:
-                self.create_text(w - 18, 23, text=self._note, font=T.f(9),
+            note_w = measure(T.f(8), self._note)
+            if 27 + title_w + 12 + note_w + 16 <= w:
+                self.create_text(w - 16, 19, text=self._note, font=T.f(8),
                                  fill=C["text3"], anchor="e")
 
-        # 数字是视觉中心：等宽数字，白字为主，脉冲时轻微偏强调色
-        num_font = T.f(22, True, T.MONO)
+        # 数字：等级最高；脉冲时轻微偏强调色
+        num_font = T.f(26, True, T.MONO)
         label = f"{self._value:,}"
-        num_fill = blend(C["text"], C["accent"], self._pulse * 0.35)
-        self.create_text(18, 38, text=label, font=num_font,
+        num_fill = blend(C["text"], self._accent, self._pulse * 0.3)
+        self.create_text(16, 36, text=label, font=num_font,
                          fill=num_fill, anchor="nw")
         nw = measure(num_font, label)
         suffix = (f"/ {self._total:,} {self._unit}"
                   if self._total is not None else self._unit)
-        self.create_text(24 + nw, 56, text=suffix, font=T.f(9),
+        self.create_text(21 + nw, 60, text=suffix, font=T.f(9),
                          fill=C["text3"], anchor="w")
+
         if self._total:
             frac = min(1.0, self._value / self._total)
-            round_rect(self, 18, h - 8, w - 18, h - 5, 1.5,
+            round_rect(self, 16, h - 9, w - 16, h - 7, 1,
                        fill=C["surface_hi"], outline="", width=0)
-            round_rect(self, 18, h - 8, 18 + (w - 36) * frac, h - 5, 1.5,
+            round_rect(self, 16, h - 9, 16 + (w - 32) * frac, h - 7, 1,
                        fill=self._accent, outline="", width=0)
 
 
@@ -524,7 +589,7 @@ class Bar(tk.Canvas):
         self._frac = 0.0                 # 真实目标值，立即更新
         self._display_frac = 0.0         # 画布上的平滑显示值
         self._anim = None
-        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Configure>", on_size_change(self._draw))
         self.bind("<Destroy>", lambda _e: self._anim and self._anim.cancel())
 
     def set(self, frac: float, immediate: bool = False) -> None:
@@ -565,20 +630,20 @@ class Bar(tk.Canvas):
 
 # ---------------------------------------------------------------- 流程步骤
 class Steps(tk.Canvas):
-    """紧凑阶段条：圆点 + 下方标签 + 连接线。
+    """水平步骤流程：节点 + 连接线 + 居中标签。
 
     状态：idle（未开始）/ active（进行中）/ done（已完成）/ error（失败）。
-    宽度不足时自动隐藏标签，只留圆点与序号，避免挤成一条。
+    节点按列居中，连线贯穿相邻节点；宽度不足时隐藏标签，只留节点与序号。
     """
 
-    def __init__(self, master, labels, height: int = 36,
+    def __init__(self, master, labels, height: int = 56,
                  bg: Optional[str] = None):
         super().__init__(master, width=10, height=height,
                          bg=bg or C["surface"], highlightthickness=0, bd=0)
         self._labels = list(labels)
         self._states = ["idle"] * len(labels)
         self._ch = height
-        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Configure>", on_size_change(self._draw))
 
     def set_states(self, states) -> None:
         states = list(states)[:len(self._labels)]
@@ -597,38 +662,54 @@ class Steps(tk.Canvas):
         if n == 0:
             return
         col = w / n
-        cy = 9
-        show_label = col >= 92
+        cy = 16
+        r = 10
+        show_label = col >= 64
+
+        # 连接线先画，节点覆盖在上层
+        for i in range(n - 1):
+            x1 = col * i + col / 2 + r + 3
+            x2 = col * (i + 1) + col / 2 - r - 3
+            if x2 <= x1:
+                continue
+            done = self._states[i] == "done"
+            self.create_line(x1, cy, x2, cy,
+                             fill=C["ok_line"] if done else C["stroke"], width=1)
+
         for i, label in enumerate(self._labels):
             state = self._states[i]
-            cx = col * i + 10
+            cx = col * i + col / 2
             color = {
                 "idle": C["stroke_hi"], "active": C["accent"],
                 "done": C["ok"], "error": C["err"],
             }.get(state, C["stroke_hi"])
+
             if state == "active":
-                self.create_oval(cx - 8, cy - 8, cx + 8, cy + 8,
+                self.create_oval(cx - r - 4, cy - r - 4, cx + r + 4, cy + r + 4,
                                  fill=C["accent_soft"], outline="")
-            self.create_oval(cx - 5, cy - 5, cx + 5, cy + 5,
-                             fill=color, outline="")
-            if state == "done":
-                self.create_text(cx, cy, text="\uE73E", font=T.icon(6),
-                                 fill=C["on_accent"])
-            elif state == "error":
-                self.create_text(cx, cy, text="\uE711", font=T.icon(6),
-                                 fill=C["on_accent"])
+                self.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                 fill=color, outline="")
+                # 中心一个白色实心点，表达“正在进行”
+                self.create_oval(cx - 2.4, cy - 2.4, cx + 2.4, cy + 2.4,
+                                 fill=C["on_dark"], outline="")
+            elif state == "idle":
+                self.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                 fill="", outline=color, width=1)
+                self.create_text(cx, cy, text=str(i + 1), font=T.f(8, True),
+                                 fill=C["text3"])
             else:
-                self.create_text(cx, cy, text=str(i + 1), font=T.f(7, True),
-                                 fill=C["on_accent"] if state != "idle" else C["text3"])
-            if i < n - 1:
-                x1 = cx + 8
-                x2 = col * (i + 1) + 2
-                if x2 > x1:
-                    self.create_line(x1, cy, x2, cy, fill=C["stroke"], width=1)
+                self.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                 fill=color, outline="")
+                glyph = "\uE73E" if state == "done" else "\uE711"
+                self.create_text(cx, cy, text=glyph, font=T.icon(7),
+                                 fill=C["on_accent"])
+
             if show_label:
-                self.create_text(cx + 12, cy + 17, text=label, font=T.f(8),
-                                 fill=C["text2"] if state != "idle" else C["text3"],
-                                 anchor="w")
+                ink = {"idle": C["text3"], "active": C["accent_hi"],
+                       "done": C["text2"], "error": C["err_deep"]}[state]
+                self.create_text(cx, cy + r + 8, text=label,
+                                 font=T.f(10, state == "active"), fill=ink,
+                                 anchor="n")
 
 
 # ---------------------------------------------------------------- 堆叠分布条
@@ -641,7 +722,7 @@ class SegBar(tk.Canvas):
         self._ch = height
         self._values: list = []
         self._colors: list = []
-        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Configure>", on_size_change(self._draw))
 
     def set(self, values, colors) -> None:
         self._values = [max(0.0, float(v)) for v in values]
@@ -907,13 +988,48 @@ class Stepper(tk.Canvas):
                                  fill=C["surface_hi"], outline="")
             self.create_text(x, h / 2, text=glyph, font=T.icon(7),
                              fill=C["text2"])
-        self.create_text(w / 2, h / 2, text=str(self._value), font=T.f(10, True),
+        self.create_text(w / 2, h / 2, text=str(self._value), font=T.f(11, True),
                          fill=C["text"])
 
 
 # ---------------------------------------------------------------- 导航
+class Tooltip:
+    """极简悬浮提示：跟随目标控件，鼠标移开即消失。"""
+
+    _tip = None
+    _label = None
+
+    @classmethod
+    def show(cls, widget, text: str) -> None:
+        cls.hide()
+        tip = tk.Toplevel(widget)
+        tip.wm_overrideredirect(True)
+        try:
+            tip.attributes("-topmost", True)
+        except tk.TclError:  # noqa: BLE001
+            pass
+        label = tk.Label(tip, text=text, bg=C["surface_hi"], fg=C["text"],
+                         font=T.f(9), padx=10, pady=6, bd=0,
+                         highlightthickness=1, highlightbackground=C["stroke_hi"])
+        label.pack()
+        x = widget.winfo_rootx() + widget.winfo_width() + 10
+        y = widget.winfo_rooty() + widget.winfo_height() // 2
+        tip.geometry(f"+{x}+{y - 14}")
+        cls._tip, cls._label = tip, label
+
+    @classmethod
+    def hide(cls) -> None:
+        if cls._tip is not None:
+            try:
+                cls._tip.destroy()
+            except tk.TclError:  # noqa: BLE001
+                pass
+            cls._tip = None
+            cls._label = None
+
+
 class NavItem(tk.Canvas):
-    """左侧深色导航项：整行高亮 + 左侧强调条。"""
+    """左侧深色导航项：整行高亮 + 左侧强调条；支持收起态（仅居中图标）。"""
 
     def __init__(
         self,
@@ -933,6 +1049,7 @@ class NavItem(tk.Canvas):
         self._command = command
         self._active = active
         self._hover = False
+        self._collapsed = False
         self._active_mix = 1.0 if active else 0.0
         self._hover_mix = 0.0
         self._active_anim = None
@@ -942,6 +1059,21 @@ class NavItem(tk.Canvas):
         self.bind("<Leave>", lambda _e: self._hover_in(False))
         self.bind("<Button-1>", self._click)
         self.bind("<Destroy>", self._on_destroy)
+        self._draw()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        if collapsed == self._collapsed:
+            return
+        self._collapsed = collapsed
+        if collapsed:
+            Tooltip.hide()
+        self._draw()
+
+    def set_width(self, width: int) -> None:
+        if width == self._cw:
+            return
+        self._cw = width
+        self.configure(width=width)
         self._draw()
 
     def _on_destroy(self, _e) -> None:
@@ -977,6 +1109,8 @@ class NavItem(tk.Canvas):
 
     def _hover_in(self, on: bool) -> None:
         self._hover = on
+        if self._collapsed:
+            Tooltip.show(self, self._text) if on else Tooltip.hide()
         self._animate(hover=True)
 
     def _click(self, _e) -> None:
@@ -986,8 +1120,6 @@ class NavItem(tk.Canvas):
     def _draw(self) -> None:
         self.delete("all")
         w, h = self._cw, self._ch
-        # 未选中：nav -> nav_hover -> nav_active 的灰阶过渡；
-        # 选中：整块混到品牌蓝（设计稿的蓝色选中态），悬停时再亮一档。
         hover_bg = blend(C["nav"], C["nav_hover"], self._hover_mix)
         off_bg = blend(hover_bg, C["nav_active"], self._active_mix)
         bg = blend(off_bg, C["nav_sel"], self._active_mix)
@@ -995,14 +1127,23 @@ class NavItem(tk.Canvas):
             bg = blend(bg, C["nav_sel_hover"], self._hover_mix * 0.5)
         if self._active_mix > 0.01 or self._hover_mix > 0.01:
             round_rect(self, 0, 2, w, h - 2, 8, fill=bg, outline="", width=0)
+        if self._active_mix > 0.01 and not self._collapsed:
+            # 左侧强调标识：细、短，只做“方位提示”，不抢背景
+            round_rect(self, 0, h / 2 - 8, 2.5, h / 2 + 8, 1.2,
+                       fill=blend(C["nav"], C["nav_accent"], self._active_mix),
+                       outline="", width=0)
         fg = blend(C["nav_muted"], C["on_dark"], self._active_mix)
-        icon_fg = blend(C["nav_icon"], C["on_dark"], self._active_mix)
+        icon_fg = blend(C["nav_icon"], C["nav_accent"], self._active_mix)
         if not self._active and self._hover_mix:
             fg = blend(fg, C["nav_text"], self._hover_mix)
             icon_fg = blend(icon_fg, C["nav_muted"], self._hover_mix)
-        self.create_text(20, h / 2, text=self._glyph, font=T.icon(11), fill=icon_fg)
-        self.create_text(42, h / 2, text=self._text,
-                         font=T.f(10, self._active), fill=fg, anchor="w")
+        if self._collapsed:
+            self.create_text(w / 2, h / 2, text=self._glyph, font=T.icon(12),
+                             fill=icon_fg)
+            return
+        self.create_text(22, h / 2, text=self._glyph, font=T.icon(11), fill=icon_fg)
+        self.create_text(44, h / 2, text=self._text,
+                         font=T.f(11, self._active), fill=fg, anchor="w")
 
 
 class StatusPill(tk.Canvas):
@@ -1024,7 +1165,7 @@ class StatusPill(tk.Canvas):
         self._tone = tone
         self._colors = self.TONES.get(tone, self.TONES["idle"])
         self._anim = None
-        self._cw = measure(T.f(9), text) + 34
+        self._cw = measure(T.f(10), text) + 34
         self.configure(width=self._cw)
         self.bind("<Destroy>", lambda _e: self._anim and self._anim.cancel())
         self._draw()
@@ -1034,7 +1175,7 @@ class StatusPill(tk.Canvas):
         new = self.TONES.get(tone, self.TONES["idle"])
         self._text = text
         self._tone = tone
-        self._cw = measure(T.f(9), text) + 34
+        self._cw = measure(T.f(10), text) + 34
         self.configure(width=self._cw)
         if self._anim:
             self._anim.cancel()
@@ -1052,7 +1193,7 @@ class StatusPill(tk.Canvas):
         round_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=fill,
                    outline=dot if self._tone != "idle" else C["stroke"], width=1)
         self.create_oval(12, h / 2 - 3, 18, h / 2 + 3, fill=dot, outline="")
-        self.create_text(24, h / 2, text=self._text, font=T.f(9), fill=fg,
+        self.create_text(24, h / 2, text=self._text, font=T.f(10), fill=fg,
                          anchor="w")
 
 
@@ -1067,7 +1208,7 @@ class SlimScroll(tk.Canvas):
         self._first, self._last = 0.0, 1.0
         self._cw = width
         self._drag = None
-        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Configure>", on_size_change(self._draw))
         self.bind("<Button-1>", self._press)
         self.bind("<B1-Motion>", self._move)
         self.bind("<ButtonRelease-1>", lambda _e: setattr(self, "_drag", None))
@@ -1137,6 +1278,10 @@ class ScrollArea(tk.Frame):
         self.bind("<Leave>", lambda _e: self.unbind_all("<MouseWheel>"))
 
     def _on_canvas(self, event) -> None:
+        # 恢复时尺寸未变，不重复 itemconfigure / 重算 scrollregion
+        if event.width == getattr(self, "_canvas_w", None):
+            return
+        self._canvas_w = event.width
         self.canvas.itemconfigure(self._win, width=event.width)
         self._sync()
 
@@ -1211,9 +1356,9 @@ class LogView(tk.Frame):
         box.place(relx=0.5, rely=0.42, anchor="center")
         tk.Label(box, text="\uE7C3", font=T.icon(16), fg=C["text3"],
                  bg=bg).pack()
-        tk.Label(box, text=empty_title, font=T.f(10), fg=C["text2"],
+        tk.Label(box, text=empty_title, font=T.f(11), fg=C["text2"],
                  bg=bg).pack(pady=(6, 2))
-        tk.Label(box, text=empty_hint, font=T.f(9), fg=C["text3"],
+        tk.Label(box, text=empty_hint, font=T.f(10), fg=C["text3"],
                  bg=bg).pack()
         self.empty.place(relx=0, rely=0, relwidth=1, relheight=1)
 
@@ -1223,7 +1368,12 @@ class LogView(tk.Frame):
         self._fade_recent: list = []
         self._fade_seq = 0
         self._fade_anim: set = set()
+        self.text.tag_configure("rowhover", background=C["surface_hi"])
+        self.text.tag_lower("rowhover")
         self.text.bind("<MouseWheel>", self._wheel)
+        self.text.bind("<Motion>", self._hover_move)
+        self.text.bind("<Leave>", lambda _e: self._set_hover_row(-1))
+        self._hover_row = -1
         self.scroll.bind("<MouseWheel>", self._wheel)
 
     # -- 分类
@@ -1336,6 +1486,25 @@ class LogView(tk.Frame):
                     return
         self.text.insert("end", line + "\n", tags)
 
+    def _hover_move(self, event) -> None:
+        try:
+            idx = self.text.index(f"@{event.x},{event.y}")
+            row = int(str(idx).split(".")[0])
+        except (tk.TclError, ValueError):
+            return
+        self._set_hover_row(row)
+
+    def _set_hover_row(self, row: int) -> None:
+        if row == self._hover_row:
+            return
+        if self._hover_row > 0:
+            self.text.tag_remove("rowhover",
+                                 f"{self._hover_row}.0",
+                                 f"{self._hover_row + 1}.0")
+        self._hover_row = row
+        if row > 0:
+            self.text.tag_add("rowhover", f"{row}.0", f"{row + 1}.0")
+
     def clear(self) -> None:
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
@@ -1407,6 +1576,7 @@ class LogTable(tk.Frame):
         "点赞失败": "✕ ", "读状态失败": "✕ ", "没看到状态变化": "✕ ",
         "like-failed": "✕ ", "read-failed": "✕ ", "no-change": "✕ ",
         "need-login": "✕ ",
+        "登录失效": "✕ ", "auth-expired": "✕ ",
     }
 
     STATUS_COLOR = {
@@ -1417,6 +1587,7 @@ class LogTable(tk.Frame):
         "点赞失败": C["err"], "读状态失败": C["err"], "没看到状态变化": C["err"],
         "like-failed": C["err"], "read-failed": C["err"], "no-change": C["err"],
         "need-login": C["err"],
+        "登录失效": C["err"], "auth-expired": C["err"],
         "点赞已受理待复查": C["warn"], "like-unconfirmed": C["warn"],
         "digg-unconfirmed": C["warn"],
         "板块": C["accent_hi"], "小结": C["ok_deep"], "问题": C["err"],
@@ -1436,8 +1607,8 @@ class LogTable(tk.Frame):
         self.text = tk.Text(
             self, bg=bg, fg=C["text"], font=(T.MONO, size),
             relief="flat", bd=0, highlightthickness=0, wrap="none",
-            state="disabled", insertwidth=0, padx=0, pady=8, height=6,
-            spacing1=3, spacing3=3, tabs=self.TABS,
+            state="disabled", insertwidth=0, padx=0, pady=10, height=6,
+            spacing1=5, spacing3=5, tabs=self.TABS,
             selectbackground=C["accent_soft"], selectforeground=C["text"],
         )
         self.scroll = SlimScroll(self, self.text, bg=bg)
@@ -1460,16 +1631,21 @@ class LogTable(tk.Frame):
         self.text.tag_configure("status-skip", foreground=C["text3"])
         self.text.tag_configure("status-fail", foreground=C["err"])
         self.text.tag_configure("status-run", foreground=C["accent"])
+        self.text.tag_configure("rowhover", background=C["surface_hi"])
+        self.text.tag_lower("rowhover")
         self.text.bind("<MouseWheel>", self._wheel)
+        self.text.bind("<Motion>", self._hover_move)
+        self.text.bind("<Leave>", lambda _e: self._set_hover_row(-1))
+        self._hover_row = -1
 
         self.empty = tk.Frame(self, bg=bg)
         box = tk.Frame(self.empty, bg=bg)
         box.place(relx=0.5, rely=0.42, anchor="center")
         tk.Label(box, text="\uE7C3", font=T.icon(16), fg=C["text3"],
                  bg=bg).pack()
-        tk.Label(box, text=empty_title, font=T.f(10), fg=C["text2"],
+        tk.Label(box, text=empty_title, font=T.f(11), fg=C["text2"],
                  bg=bg).pack(pady=(6, 2))
-        tk.Label(box, text=empty_hint, font=T.f(9), fg=C["text3"],
+        tk.Label(box, text=empty_hint, font=T.f(10), fg=C["text3"],
                  bg=bg).pack()
         self.empty.place(relx=0, rely=0, relwidth=1, relheight=1)
 
@@ -1562,6 +1738,25 @@ class LogTable(tk.Frame):
             self.text.tag_remove("hide", "1.0", "end")
             self.text.tag_remove("hit", "1.0", "end")
 
+    def _hover_move(self, event) -> None:
+        try:
+            idx = self.text.index(f"@{event.x},{event.y}")
+            row = int(str(idx).split(".")[0])
+        except (tk.TclError, ValueError):
+            return
+        self._set_hover_row(row)
+
+    def _set_hover_row(self, row: int) -> None:
+        if row == self._hover_row:
+            return
+        if self._hover_row > 0:
+            self.text.tag_remove("rowhover",
+                                 f"{self._hover_row}.0",
+                                 f"{self._hover_row + 1}.0")
+        self._hover_row = row
+        if row > 0:
+            self.text.tag_add("rowhover", f"{row}.0", f"{row + 1}.0")
+
     def clear(self) -> None:
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
@@ -1633,7 +1828,7 @@ class ModeCard(tk.Canvas):
                  bg: str = C["bg"]):
         # 说明文字要按实际字号换行，高度就不能写死——先在不可见 Label 上量一次
         if height is None:
-            probe = tk.Label(master, text=desc, font=T.f(9),
+            probe = tk.Label(master, text=desc, font=T.f(10),
                              wraplength=width - 56, justify="left")
             desc_h = probe.winfo_reqheight()
             probe.destroy()
@@ -1694,25 +1889,119 @@ class ModeCard(tk.Canvas):
                    fill=blend(C["surface"], C["accent_soft"], mix * 0.5),
                    outline=outline, width=1 + mix)
         self.create_image(34, 40, image=self._img, anchor="center")
-        self.create_text(66, 32, text=self._title, font=T.f(13, True),
+        self.create_text(66, 32, text=self._title, font=T.f(14, True),
                          fill=C["text"], anchor="w")
         # 说明按宽度折行
-        self.create_text(28, 78, text=self._desc, font=T.f(9), fill=C["text2"],
+        self.create_text(28, 78, text=self._desc, font=T.f(10), fill=C["text2"],
                          anchor="nw", width=w - 56, justify="left")
         y = h - 34
         x = 28
         for text in self._tags:
-            tw = measure(T.f(8), text) + 20
+            tw = measure(T.f(9), text) + 20
             round_rect(self, x, y - 11, x + tw, y + 11, 11,
                        fill=blend(C["surface_hi"], C["accent_soft"], mix),
                        outline="", width=0)
-            self.create_text(x + 10, y, text=text, font=T.f(8),
+            self.create_text(x + 10, y, text=text, font=T.f(9),
                              fill=blend(C["text2"], C["accent_hi"], mix),
                              anchor="w")
             x += tw + 8
 
 
 # ---------------------------------------------------------------- 文本 / 输入
+class Toast(tk.Canvas):
+    """轻量提示：底部居中浮出，停留后自行上移消失。"""
+
+    def __init__(self, master, bg: str):
+        super().__init__(master, height=38, width=10, bg=bg,
+                         highlightthickness=0, bd=0)
+        self._bg = bg
+        self._anim = None
+        self._job = None
+        self._text = ""
+        self._tone = C["ok"]
+
+    def show(self, text: str, tone: str = "ok", duration: int = 2000) -> None:
+        self._text = text
+        self._tone = {"ok": C["ok"], "warn": C["warn"],
+                      "err": C["err"]}[tone]
+        font = T.f(10)
+        w = measure(font, text) + 58
+        self.configure(width=w)
+        self._draw()
+
+        if self._job:
+            try:
+                self.after_cancel(self._job)
+            except tk.TclError:
+                pass
+        if self._anim:
+            self._anim.cancel()
+
+        pw = self.master.winfo_width() or self.winfo_toplevel().winfo_width()
+        ph = self.master.winfo_height() or self.winfo_toplevel().winfo_height()
+        side = 220 if pw > 900 else 0
+        base_x = side + (pw - side - w) // 2
+        base_y = ph - 58
+        self.place(x=base_x, y=base_y + 16, width=w, height=38)
+        self.lift()
+
+        def drop(t: float) -> None:
+            self.place_configure(y=round(base_y + 16 * (1.0 - t)))
+
+        self._anim = motion.animate(motion.CARD, drop)
+        self._job = self.after(duration, self._hide)
+
+    def _hide(self) -> None:
+        y0 = self.winfo_y()
+
+        def rise(t: float) -> None:
+            self.place_configure(y=round(y0 - 14 * t))
+            if t >= 1.0:
+                self.place_forget()
+
+        self._anim = motion.animate(motion.HOVER, rise)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        w, h = int(self["width"]), 38
+        round_rect(self, 1, 1, w - 1, h - 1, 10, fill=C["surface_hi"],
+                   outline=C["stroke_hi"], width=1)
+        self.create_oval(17, h / 2 - 3, 23, h / 2 + 3, fill=self._tone,
+                         outline="")
+        self.create_text(32, h / 2, text=self._text, font=T.f(10),
+                         fill=C["text"], anchor="w")
+
+
+class InfoList(tk.Frame):
+    """键值列表：统一行高、标签列宽与分隔线，用于配置/版本这类只读信息。"""
+
+    def __init__(self, master, bg: Optional[str] = None,
+                 label_w: int = 92, row_h: int = 30):
+        super().__init__(master, bg=bg or C["surface"])
+        self._bg = bg or C["surface"]
+        self._label_w = label_w
+        self._row_h = row_h
+
+    def set_rows(self, rows) -> None:
+        for child in self.winfo_children():
+            child.destroy()
+        for i, (key, value) in enumerate(rows):
+            row = tk.Frame(self, bg=self._bg, height=self._row_h)
+            row.pack(fill="x")
+            row.pack_propagate(False)
+            box = tk.Frame(row, bg=self._bg, width=self._label_w,
+                           height=self._row_h)
+            box.pack(side=LEFT)
+            box.pack_propagate(False)
+            tk.Label(box, text=key, font=T.f(9), fg=C["text3"],
+                     bg=self._bg, anchor="w").place(x=0, rely=0.5, anchor="w")
+            tk.Label(row, text=value, font=T.f(10), fg=C["text"], bg=self._bg,
+                     anchor="w").pack(side=LEFT, fill="x", expand=True)
+            if i < len(rows) - 1:
+                tk.Frame(row, bg=C["stroke"], height=1).place(
+                    x=0, rely=1.0, relwidth=1.0, anchor="sw")
+
+
 def label(master, text: str, size: int = 10, color: str = C["text2"],
           bold: bool = False, bg: Optional[str] = None, **kw) -> tk.Label:
     return tk.Label(master, text=text, font=T.f(size, bold), fg=color,
@@ -1799,9 +2088,9 @@ class EventList(tk.Frame):
         box.place(relx=0.5, rely=0.45, anchor="center")
         tk.Label(box, text="\uE7C3", font=T.icon(15), fg=C["text3"],
                  bg=bg).pack()
-        tk.Label(box, text=empty_title, font=T.f(10), fg=C["text2"],
+        tk.Label(box, text=empty_title, font=T.f(11), fg=C["text2"],
                  bg=bg).pack(pady=(6, 2))
-        tk.Label(box, text=empty_hint, font=T.f(9), fg=C["text3"],
+        tk.Label(box, text=empty_hint, font=T.f(10), fg=C["text3"],
                  bg=bg).pack()
         self.empty.place(relx=0, rely=0, relwidth=1, relheight=1)
 
@@ -1822,31 +2111,44 @@ class EventList(tk.Frame):
         return "系统"
 
     def append(self, line: str, stamp: Optional[str] = None) -> None:
+        self.append_many([line], stamp)
+
+    def append_many(self, lines, stamp: Optional[str] = None) -> None:
+        """批量追加多行。
+
+        逐行 append 时每条都要 toggle 两次 state、算一次 yview、取一次
+        ``index``、再 ``see('end')`` 一次；实测 300 条约 8 秒，直接把主线程
+        卡死。这里把 state 切换、行数统计和滚动各收敛成一次，300 条降到
+        百毫秒级。
+        """
         import time as _time
 
-        level, group = LogView.classify(line)
-        code = LogView.CODES.get(level, "INFO")
-        bucket = self.LEVEL_BUCKET.get(level, "info")
-        at_bottom = self.text.yview()[1] >= 0.999
+        if not lines:
+            return
         now = stamp or _time.strftime("%H:%M:%S")
-        self._rows += 1
-        row = f"row{self._rows}"
-        tags = (group, row, f"lvl-{bucket}")
-        # 单行事件内容过长时截断，避免撑出横向裁切（完整内容仍可通过筛选/复制查看）
-        content = line if len(line) <= 150 else line[:149] + "…"
+        at_bottom = self.text.yview()[1] >= 0.999
         self.text.configure(state="normal")
-        self.text.insert("end", f"{now}\t", ("src",) + tags)
-        self.text.insert("end", f" {code.strip()} \t",
-                         (f"badge-{code.strip()}",) + tags)
-        self.text.insert("end", f"{self.source_of(line)}\t", ("src",) + tags)
-        self.text.insert("end", f"{content}\n",
-                         (level if group == "quiet" else "text2",) + tags)
+        for line in lines:
+            level, group = LogView.classify(line)
+            code = LogView.CODES.get(level, "INFO")
+            bucket = self.LEVEL_BUCKET.get(level, "info")
+            self._rows += 1
+            row = f"row{self._rows}"
+            tags = (group, row, f"lvl-{bucket}")
+            # 单行事件内容过长时截断，避免撑出横向裁切
+            content = line if len(line) <= 150 else line[:149] + "…"
+            self.text.insert("end", f"{now}\t", ("src",) + tags)
+            self.text.insert("end", f" {code.strip()} \t",
+                             (f"badge-{code.strip()}",) + tags)
+            self.text.insert("end", f"{self.source_of(line)}\t", ("src",) + tags)
+            self.text.insert("end", f"{content}\n",
+                             (level if group == "quiet" else "text2",) + tags)
+            if self._search:
+                self._apply_search_row(row, line)
         # 与旧 LogView 一致：超过 3000 行裁掉最旧的 800 行，避免长任务无限增长
         line_count = int(self.text.index("end-1c").split(".")[0])
         if line_count > 3000:
             self.text.delete("1.0", "800.0")
-        if self._search:
-            self._apply_search_row(row, line)
         self.text.configure(state="disabled")
         if at_bottom and self._autoscroll:
             self.text.see("end")

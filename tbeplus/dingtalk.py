@@ -231,16 +231,50 @@ def bring_home_to_front() -> bool:
 # ---------------------------------------------------------------------------
 # token
 # ---------------------------------------------------------------------------
-def token_from_home() -> str:
-    """只从 TBeHome.exe 进程内存读 token。"""
+def tokens_from_home(limit: int = 40) -> List[str]:
+    """从 TBeHome.exe 进程内存读出**全部**候选 token（未校验）。
+
+    以前只保留 ``max(found)`` 那一个。问题是客户端里常常同时存在旧 token
+    的残留（出现次数更多），真正的当前 token 反而排在后面，于是永远拿到
+    过期值、一直"连接不上"。这里把所有候选按出现次数排序后返回，逐个校验。
+    """
     found: dict = {}
-    for pid in home_pids()[:6]:
-        newsapi._scan_process(pid, found, budget=400)
-        if found:
-            break
+    # 不要扫到第一个有命中的进程就停：CEF 是多进程，network 进程里的值更新。
+    for pid in home_pids():
+        newsapi._scan_process(pid, found, budget=800)
     if not found:
+        return []
+    ordered = sorted(found.items(), key=lambda kv: (-kv[1], kv[0]))
+    return [token for token, _count in ordered[:limit]]
+
+
+def token_from_home() -> str:
+    """兼容旧调用：返回出现次数最多的候选（不保证登录态有效）。"""
+    tokens = tokens_from_home(limit=1)
+    return tokens[0] if tokens else ""
+
+
+def find_valid_token_from_home(status: Optional[StatusFn] = None) -> str:
+    """在内存候选里找第一个真正能通过登录校验的 token。"""
+    tokens = tokens_from_home()
+    if not tokens:
         return ""
-    return max(found.items(), key=lambda kv: kv[1])[0]
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe(token: str) -> bool:
+        try:
+            return NewsApi(token, timeout=10).check()
+        except Exception:  # noqa: BLE001
+            return False
+
+    if status is not None and len(tokens) > 1:
+        status(f"发现 {len(tokens)} 个候选 token，正在逐个校验…")
+    with ThreadPoolExecutor(max_workers=min(6, len(tokens))) as pool:
+        results = list(pool.map(probe, tokens))
+    for token, ok in zip(tokens, results):
+        if ok:
+            return token
+    return ""
 
 
 def token_valid(token: str, timeout: float = 8.0) -> bool:
@@ -265,18 +299,21 @@ def watch_token(
     while time.time() < deadline:
         if stop_event is not None and stop_event.is_set():
             return ""
-        token = token_from_home()
-        if token:
-            status("发现 token，正在校验…")
-            if token_valid(token):
+        tokens = tokens_from_home()
+        if tokens:
+            token = find_valid_token_from_home(status=status)
+            if token:
                 newsapi.remember_token(state_path, token, "钉钉版e+内存")
                 log("  已接管 token（来自钉钉版 e+），之后可纯 HTTP 运行。")
                 return token
-            log("  读到的 token 已失效，继续等待登录态刷新…")
+            # 有候选但全部过期：这不是"还没加载"，是客户端当前登录态已失效。
+            status("token 已过期：请在客户端重新登录后点「重试」")
+            log("  客户端内存里读到 token，但服务端返回「登录超时」——"
+                "说明当前登录态已过期，不是网络问题。请在客户端重新登录。")
         now = time.time()
         if now - last_note > 8:
             last_note = now
-            status("等待「新闻资讯」加载…")
+            status("等待客户端登录 / 打开「新闻资讯」…")
         time.sleep(2)
     return ""
 

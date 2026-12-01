@@ -87,7 +87,7 @@ def main() -> None:
 
     from tbeplus.config import load_config
     from tbeplus.ui import (App, CONFIG, CONNECT, HOME, LOG, PREFS, SETTINGS,
-                            VERSION_PAGE)
+                            VERSION_PAGE, _enable_dpi_awareness)
 
     out = sys.argv[1] if len(sys.argv) > 1 else "shot_home.png"
     page_name = sys.argv[2] if len(sys.argv) > 2 else "home"
@@ -96,6 +96,7 @@ def main() -> None:
              "connect": CONNECT, "config": CONFIG, "version": VERSION_PAGE,
              "prefs": PREFS}
 
+    _enable_dpi_awareness()   # 与真实启动路径一致（Per-Monitor V2）
     try:
         from tbeplus.app_icon import set_app_user_model_id
         set_app_user_model_id()
