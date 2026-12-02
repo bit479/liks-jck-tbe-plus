@@ -144,15 +144,19 @@ async def case_unknown_fallback() -> None:
     orig_api = eng_mod.NewsApi
     orig_remember = eng_mod.remembered_token
     orig_scan = eng_mod.scan_token_in_memory
+    import tbeplus.dingtalk as _dt
+    orig_find = _dt.find_valid_token_from_home
     eng_mod.NewsApi = FakeApi
     eng_mod.remembered_token = lambda _p: "a" * 32
     eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    _dt.find_valid_token_from_home = lambda status=None: ""
     try:
         ok = await eng.ensure_http()
     finally:
         eng_mod.NewsApi = orig_api
         eng_mod.remembered_token = orig_remember
         eng_mod.scan_token_in_memory = orig_scan
+        _dt.find_valid_token_from_home = orig_find
 
     check(ok is True, "ensure_http 返回 True（沿用超时 token）")
     check(eng.http is not None, "http 会话已建立")
@@ -189,9 +193,12 @@ async def case_token_expired_early() -> None:
     orig_api = eng_mod.NewsApi
     orig_remember = eng_mod.remembered_token
     orig_scan = eng_mod.scan_token_in_memory
+    import tbeplus.dingtalk as _dt
+    orig_find = _dt.find_valid_token_from_home
     eng_mod.NewsApi = ExpiredApi
     eng_mod.remembered_token = lambda _p: "a" * 32
     eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    _dt.find_valid_token_from_home = lambda status=None: ""
     raised = ""
     try:
         await eng.ensure_http()
@@ -201,6 +208,7 @@ async def case_token_expired_early() -> None:
         eng_mod.NewsApi = orig_api
         eng_mod.remembered_token = orig_remember
         eng_mod.scan_token_in_memory = orig_scan
+        _dt.find_valid_token_from_home = orig_find
 
     check(bool(raised), "抛出 DingtalkTokenRequired")
     check("重新登录" in raised, f"错误里明确提示重新登录（{raised[:40]}…）")
@@ -240,15 +248,19 @@ async def case_no_prod_state_pollution() -> None:
     orig_api = eng_mod.NewsApi
     orig_remember = eng_mod.remembered_token
     orig_scan = eng_mod.scan_token_in_memory
+    import tbeplus.dingtalk as _dt
+    orig_find = _dt.find_valid_token_from_home
     eng_mod.NewsApi = OkApi
     eng_mod.remembered_token = lambda _p: "f" * 32
     eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    _dt.find_valid_token_from_home = lambda status=None: ""
     try:
         ok = await eng.ensure_http()
     finally:
         eng_mod.NewsApi = orig_api
         eng_mod.remembered_token = orig_remember
         eng_mod.scan_token_in_memory = orig_scan
+        _dt.find_valid_token_from_home = orig_find
 
     after = prod.read_bytes() if prod.is_file() else None
     check(ok is True, "认证成功")

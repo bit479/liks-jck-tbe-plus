@@ -185,7 +185,11 @@ def main() -> int:
     dt.tokens_from_home = lambda *a, **k: []
     dt.network_reachable = lambda timeout=8.0: False      # 没连内网
     dt.vpn_hint = lambda: "请用 aTrust 连接公司内网后重试"
-    dt.time.sleep = lambda s: None
+    # 虚拟时钟：refresh_token 现在等 45 秒，不虚拟化的话测试会真空转 45s
+    clock = {"t": 0.0}
+    orig_time = dt.time.time
+    dt.time.time = lambda: clock["t"]
+    dt.time.sleep = lambda s: clock.__setitem__("t", clock["t"] + s)
 
     stuck_msgs = []
     dt.refresh_token(Path("x"), log=lambda _m: None,
@@ -220,8 +224,26 @@ def main() -> int:
     dt.bring_home_to_front = orig_bring
     dt.tokens_from_home = orig_tokens
     dt.time.sleep = orig_sleep
+    dt.time.time = orig_time
     dt.find_valid_token_from_home = orig_valid
     dt.newsapi.remember_token = orig_remember
+
+    print("\n[8] 内存 token 校验：超时不能过短（会误判有效 token 为过期）")
+    # 2.1.0 的真实故障：find_valid_token_from_home 用 timeout=10 校验，
+    # 而 check_login 要打 detail（实测 13~35 秒），必然超时，
+    # 于是把有效 token 全判成"登录超时"，用户"已登录却一直失败"。
+    import inspect
+    src = inspect.getsource(dt.find_valid_token_from_home)
+    # 只检查真正的代码行（注释里会提到历史值，不能误伤）
+    code_lines = [ln for ln in src.splitlines()
+                  if "timeout=" in ln and not ln.strip().startswith("#")]
+    low = " ".join(code_lines)
+    check("timeout=35" in low,
+          f"校验超时给足 35 秒（实际 {code_lines[:1]}）")
+    check("check_login" in src,
+          "用 check_login 三态判断（ok/expired/unknown）")
+    check("unknown" in src,
+          "区分 unknown：判不了时不冤枉有效 token")
 
     print("\n" + "=" * 56)
     if FAILS:

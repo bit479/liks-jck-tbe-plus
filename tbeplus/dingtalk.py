@@ -509,24 +509,38 @@ def token_from_home() -> str:
 
 
 def find_valid_token_from_home(status: Optional[StatusFn] = None) -> str:
-    """在内存候选里找第一个真正能通过登录校验的 token。"""
+    """在内存候选里找第一个真正能通过登录校验的 token。
+
+    注意超时：校验走 check_login → 需要打 detail 接口，实测 20~30 秒。
+    以前这里只给 timeout=10，必然超时，于是**把有效 token 全判成
+    "登录超时"**（用户遇到的"已登录却一直失败"就是这么来的）。
+    现在给足时间，并且区分三态：
+      - ok      ：服务端确认可用
+      - expired ：服务端明确回"登录超时"，真的失效
+      - unknown ：超时/抖动，判不了，不冤枉 token
+    """
     tokens = tokens_from_home()
     if not tokens:
         return ""
     from concurrent.futures import ThreadPoolExecutor
 
-    def probe(token: str) -> bool:
+    def probe(token: str) -> str:
         try:
-            return NewsApi(token, timeout=10).check()
+            return NewsApi(token, timeout=35).check_login()
         except Exception:  # noqa: BLE001
-            return False
+            return "unknown"
 
     if status is not None and len(tokens) > 1:
         status(f"发现 {len(tokens)} 个候选 token，正在逐个校验…")
     with ThreadPoolExecutor(max_workers=min(6, len(tokens))) as pool:
         results = list(pool.map(probe, tokens))
-    for token, ok in zip(tokens, results):
-        if ok:
+    # 先取确认可用的
+    for token, state in zip(tokens, results):
+        if state == "ok":
+            return token
+    # 没有确认可用的：把"判不了"的留给调用方去试，总比直接判死好
+    for token, state in zip(tokens, results):
+        if state == "unknown":
             return token
     return ""
 
@@ -630,7 +644,9 @@ def auto_prepare(
         log("  自动点击没成功，仍在后台等待 token。")
 
     status("正在读取登录信息…")
-    token = watch_token(state_path, timeout=15, log=log, status=status,
+    # 给足时间：校验走 detail 接口，实测 13~35 秒。以前只给 15 秒，
+    # 一次完整校验都跑不完就判失败（用户"已登录却读不到 token"的原因之一）。
+    token = watch_token(state_path, timeout=45, log=log, status=status,
                         stop_event=stop_event)
     if token:
         return token
@@ -686,7 +702,9 @@ def refresh_token(
         bring_home_to_front()
         open_news_section(log)
 
-        deadline = time.time() + 12
+        # 同 watch_token：校验要打 detail 接口（13~35 秒），给 12 秒必然
+        # 一次都校验不完，会把有效 token 误判成失败。
+        deadline = time.time() + 45
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return ""

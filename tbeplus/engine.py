@@ -244,17 +244,18 @@ class LikeEngine:
             unknown_source = source
 
         # 从已登录客户端进程内存里找。钉钉版只读 TBeHome，绝不读旧版 TBe。
-        images = ("TBeHome.exe",) if (self.cfg.dingtalk_news and not self.cfg.portal_cards) else (
-            "TBeHome.exe", "TBe.exe")
-        token = await asyncio.to_thread(scan_token_in_memory, images)
+        # 用 find_valid_token_from_home：它会并发校验所有候选、且区分
+        # ok/expired/unknown，不会因为 detail 慢就把有效 token 判死。
+        from .dingtalk import find_valid_token_from_home
+        token = await asyncio.to_thread(
+            find_valid_token_from_home, lambda text: self.log(f"  {text}"))
         if token:
             api = NewsApi(token, self.cfg.api_base, timeout=self.cfg.api_request_timeout)
-            if await asyncio.to_thread(api.check):
-                self.http = api
-                self._token_source = "客户端内存"
-                remember_token(state_path, token, "客户端内存")
-                self.log("  认证：从客户端内存取到 token，已缓存到 state.json（纯 HTTP 模式）")
-                return True
+            self.http = api
+            self._token_source = "客户端内存"
+            remember_token(state_path, token, "客户端内存")
+            self.log("  认证：从客户端内存取到 token，已缓存到 state.json（纯 HTTP 模式）")
+            return True
         if unknown_api is not None:
             self.http = unknown_api
             self._token_source = unknown_source
