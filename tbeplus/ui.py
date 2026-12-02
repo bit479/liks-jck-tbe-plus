@@ -171,6 +171,7 @@ class App:
         self._auto_launch_armed = False   # 认证成功后是否自动接着跑
         self._result_summary = ""         # 完成结果摘要（展示在结果区）
         self._vpn_hint_shown = False      # 本轮是否已弹过"连内网"提示
+        self._auth_warned = False         # 本轮是否已弹过"登录失效"提示
         self.mode: str | None = None
         self.cur_section: str | None = None
         self.sections: dict = {}
@@ -2849,6 +2850,33 @@ class App:
             self.elapsed_var.set(f"用时 {sec // 60:02d}:{sec % 60:02d}")
         self._recalc()
         self._sync_attach_button()
+        # 登录态失效导致整批中断时，主动告诉用户怎么办（别只留一行错误）
+        self._maybe_warn_auth_expired()
+
+    def _maybe_warn_auth_expired(self) -> None:
+        """结果里出现 auth-expired 就弹窗引导重新登录，避免用户以为程序坏了。"""
+        if getattr(self, "_auth_warned", False):
+            return
+        summary = self._result_summary or ""
+        err = self._last_error or ""
+        text = summary + "\n" + err
+        if not any(k in text for k in ("auth-expired", "登录超时", "登录状态已过期")):
+            return
+        self._auth_warned = True
+        self.pill.set("需重新登录", "warn")
+        self.stage_var.set("登录态已失效")
+        self.current_var.set("钉钉版登录态已过期，需要重新登录客户端。")
+        messagebox.showwarning(
+            "需要重新登录钉钉版 e+",
+            "新闻站返回「登录超时」，说明钉钉版 e+ 的登录状态已经过期。\n\n"
+            "请这样处理：\n"
+            "1. 打开钉钉版 e+，退出或重新登录你的账号；\n"
+            "2. 登录后点开一次「新闻资讯」，确认能看到新闻列表；\n"
+            "3. 回到本程序，点主界面右侧的「刷新 Token」；\n"
+            "4. 再点「一键开始任务」即可。\n\n"
+            "（登录是账号安全验证，程序不能替你完成。）",
+            parent=self.root,
+        )
 
     def _show_result_row(self, summary: str) -> None:
         """显示完成结果条。cur_row 未 pack 时不能用 before，避免 TclError。"""
@@ -3120,6 +3148,7 @@ class App:
         self.running = True
         self.finished_ok = False
         self._last_error = ""
+        self._auth_warned = False      # 每轮重新允许一次"登录失效"提示
         self.started_at = time.monotonic()
         self.current_time.set(time.strftime("%H:%M:%S"))
         self.pill.set("连接中", "run")

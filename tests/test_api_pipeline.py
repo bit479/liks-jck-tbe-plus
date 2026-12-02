@@ -120,6 +120,10 @@ async def case_unknown_fallback() -> None:
         def list_page(self, code="", page_no=1, page_size=5):
             return [{"id": 1}], 1     # 列表可用
 
+        def detail(self, aid):
+            # 模拟详情接口超时（网络抖动），不应判死
+            raise eng_mod.NewsApiError("timed out")
+
     # 让 state.json 里有一个 token，并替换 NewsApi 构造与内存扫描
     orig_api = eng_mod.NewsApi
     orig_remember = eng_mod.remembered_token
@@ -139,11 +143,59 @@ async def case_unknown_fallback() -> None:
     check(eng._token_source == "state.json", f"来源记为 state.json（实际 {eng._token_source}）")
 
 
+async def case_token_expired_early() -> None:
+    """token 明确过期时，必须在认证阶段就拦截并提示重新登录，
+    而不是放行后让用户跑完整轮才看到"点赞中断"。"""
+    print("\n[5] token 明确过期 → 认证阶段拦截，提示重新登录")
+    import tbeplus.engine as eng_mod
+
+    cfg = Config()
+    cfg.http_mode = True
+    cfg.portal_cards = []
+    cfg.dingtalk_news = True
+    cfg.api_request_timeout = 5.0
+    eng = LikeEngine(cfg, log=lambda _m: None)
+
+    class ExpiredApi:
+        def __init__(self, *a, **k):
+            pass
+
+        def list_page(self, code="", page_no=1, page_size=5):
+            return [{"id": 1}], 1
+
+        def detail(self, aid):
+            raise eng_mod.NewsAuthError("登录超时，请重新登录")
+
+        def check_login(self):
+            return "expired"
+
+    orig_api = eng_mod.NewsApi
+    orig_remember = eng_mod.remembered_token
+    orig_scan = eng_mod.scan_token_in_memory
+    eng_mod.NewsApi = ExpiredApi
+    eng_mod.remembered_token = lambda _p: "a" * 32
+    eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    raised = ""
+    try:
+        await eng.ensure_http()
+    except eng_mod.DingtalkTokenRequired as exc:
+        raised = str(exc)
+    finally:
+        eng_mod.NewsApi = orig_api
+        eng_mod.remembered_token = orig_remember
+        eng_mod.scan_token_in_memory = orig_scan
+
+    check(bool(raised), "抛出 DingtalkTokenRequired")
+    check("重新登录" in raised, f"错误里明确提示重新登录（{raised[:40]}…）")
+    check(eng.http is None, "没有把失效 token 当成可用")
+
+
 async def main() -> int:
     await case_ok()
     await case_expired()
     await case_rejected()
     await case_unknown_fallback()
+    await case_token_expired_early()
     print("\n" + "=" * 52)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过")

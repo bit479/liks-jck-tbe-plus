@@ -196,15 +196,37 @@ class LikeEngine:
             if not items:
                 self.log(f"  {source} 的列表为空，继续找…")
                 continue
-            # 2) 列表可达：token 是 32 位 hex 就认为可用（真正的有效性由运行期兜底）
+            # 2) 列表可达：token 格式对，再用**第一篇详情**快速验一次登录态。
+            # 详情接口虽慢，但只打一篇、且有明确 auth 语义：
+            # 明确"登录超时"就立刻判断失效，别放行后让用户等完整轮才看到失败
+            # （用户反馈的"点赞会中断"正是这种：跑一半全批 auth-expired）。
             ok_format = len(token) == 32 and all(
                 c in "0123456789abcdefABCDEF" for c in token)
             if ok_format:
-                self.http = api
-                self._token_source = source
-                remember_token(state_path, token, source)
-                self.log(f"  认证：纯 HTTP 模式（token 来自 {source}），不需要客户端在线")
-                return True
+                aid = ""
+                for it in items:
+                    raw_id = it.get("id") or it.get("article_id")
+                    if raw_id is not None:
+                        aid = str(raw_id)
+                        break
+                expired = False
+                if aid:
+                    try:
+                        await asyncio.to_thread(api.detail, aid)
+                    except NewsAuthError:
+                        expired = True
+                    except NewsApiError:
+                        pass      # 超时/网络抖动，不在这里判死，交给运行期
+                if expired:
+                    self.log(f"  {source} 的 token 已失效（详情接口回「登录超时」）。")
+                    self._auth_expired = True
+                    continue      # 明确失效，不放进 unknown 兜底
+                else:
+                    self.http = api
+                    self._token_source = source
+                    remember_token(state_path, token, source)
+                    self.log(f"  认证：纯 HTTP 模式（token 来自 {source}），不需要客户端在线")
+                    return True
             # 3) 格式不对：再走一次完整校验，尽量救回来
             state = await asyncio.to_thread(api.check_login)
             if state == "ok":
@@ -233,6 +255,12 @@ class LikeEngine:
             self._token_source = unknown_source
             self.log(f"  认证：沿用 {unknown_source} 的 token（详情校验超时，列表可用）")
             return True
+        if self._auth_expired:
+            raise DingtalkTokenRequired(
+                "钉钉版 e+ 的登录状态已过期（新闻站返回「登录超时」）。"
+                "请重新登录钉钉版 e+，点开一次「新闻资讯」确认能看到新闻，"
+                "再回本程序点「刷新 Token」，然后重新开始。"
+            )
         if self.cfg.dingtalk_news and not self.cfg.portal_cards:
             raise DingtalkTokenRequired(
                 "钉钉版没有可用的登录信息。请先登录钉钉版 e+，"
