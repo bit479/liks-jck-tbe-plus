@@ -21,6 +21,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .cdp import CDPSession, CDPError, list_targets
@@ -147,9 +148,13 @@ class LikeEngine:
         dry_run: bool = False,
         log: Optional[LogFn] = None,
         stop_flag: Optional[Callable[[], bool]] = None,
+        state_path: Optional[Path] = None,
     ):
         self.cfg = config
         self.dry_run = dry_run
+        # token 缓存文件。测试必须注入临时路径——否则会把假 token
+        # 写进真实 state.json，导致程序"一直用不了"（踩过这个坑）。
+        self.state_path = state_path or (APP_DIR / "state.json")
         self._log = log or (lambda _: None)
         self._stop = stop_flag or (lambda: False)
         # 新闻站栏目名 → section_code 的缓存（一次运行里查一次就够）
@@ -170,7 +175,7 @@ class LikeEngine:
             return False
         self._http_checked = True
 
-        state_path = APP_DIR / "state.json"
+        state_path = self.state_path
         candidates = []
         if self.cfg.news_token.strip():
             candidates.append((self.cfg.news_token.strip(), "config.json"))

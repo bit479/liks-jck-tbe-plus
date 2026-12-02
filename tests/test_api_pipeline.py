@@ -30,6 +30,20 @@ def check(cond: bool, label: str) -> None:
         FAILS.append(label)
 
 
+def _tmp_state() -> Path:
+    """测试专用的临时 state.json 路径。
+
+    绝不能指向 APP_DIR/state.json：ensure_http 成功时会 remember_token，
+    用假 token 跑测试会把真实配置写成假值，导致程序永远"用不了"。
+    """
+    import tempfile
+    f = tempfile.NamedTemporaryFile(prefix="tbe_state_", suffix=".json", delete=False)
+    f.close()
+    p = Path(f.name)
+    p.unlink(missing_ok=True)
+    return p
+
+
 def make_engine(api) -> LikeEngine:
     cfg = Config()
     cfg.api_mode = True
@@ -37,7 +51,8 @@ def make_engine(api) -> LikeEngine:
     cfg.api_verify = False
     cfg.api_concurrency = 4
     cfg.api_rate = 0
-    eng = LikeEngine(cfg, log=lambda _m: None)
+    eng = LikeEngine(cfg, log=lambda _m: None,
+                     state_path=_tmp_state())
     eng.http = api
     eng._http_checked = True
     return eng
@@ -108,7 +123,8 @@ async def case_unknown_fallback() -> None:
     cfg.portal_cards = []
     cfg.dingtalk_news = True
     cfg.api_request_timeout = 5.0
-    eng = LikeEngine(cfg, log=lambda _m: None)
+    eng = LikeEngine(cfg, log=lambda _m: None,
+                     state_path=_tmp_state())
 
     class FakeApi:
         def __init__(self, *a, **k):
@@ -154,7 +170,8 @@ async def case_token_expired_early() -> None:
     cfg.portal_cards = []
     cfg.dingtalk_news = True
     cfg.api_request_timeout = 5.0
-    eng = LikeEngine(cfg, log=lambda _m: None)
+    eng = LikeEngine(cfg, log=lambda _m: None,
+                     state_path=_tmp_state())
 
     class ExpiredApi:
         def __init__(self, *a, **k):
@@ -190,12 +207,61 @@ async def case_token_expired_early() -> None:
     check(eng.http is None, "没有把失效 token 当成可用")
 
 
+async def case_no_prod_state_pollution() -> None:
+    """跑测试绝不能写生产 state.json。
+
+    2.0.8 的真实故障：测试用假 token 走 ensure_http，成功后
+    remember_token 把 "a"*32 写进真实 state.json，程序从此一直失败。
+    """
+    print("\n[6] 测试不污染生产 state.json")
+    import tbeplus.engine as eng_mod
+    from tbeplus.config import APP_DIR
+
+    prod = APP_DIR / "state.json"
+    before = prod.read_bytes() if prod.is_file() else None
+
+    cfg = Config()
+    cfg.http_mode = True
+    cfg.portal_cards = []
+    cfg.dingtalk_news = True
+    cfg.api_request_timeout = 5.0
+    eng = LikeEngine(cfg, log=lambda _m: None, state_path=_tmp_state())
+
+    class OkApi:
+        def __init__(self, *a, **k):
+            pass
+
+        def list_page(self, code="", page_no=1, page_size=5):
+            return [{"id": 1}], 1
+
+        def detail(self, aid):
+            return {"is_digg": False}
+
+    orig_api = eng_mod.NewsApi
+    orig_remember = eng_mod.remembered_token
+    orig_scan = eng_mod.scan_token_in_memory
+    eng_mod.NewsApi = OkApi
+    eng_mod.remembered_token = lambda _p: "f" * 32
+    eng_mod.scan_token_in_memory = lambda _imgs=(): ""
+    try:
+        ok = await eng.ensure_http()
+    finally:
+        eng_mod.NewsApi = orig_api
+        eng_mod.remembered_token = orig_remember
+        eng_mod.scan_token_in_memory = orig_scan
+
+    after = prod.read_bytes() if prod.is_file() else None
+    check(ok is True, "认证成功")
+    check(before == after, "生产 state.json 字节未变（未被假 token 污染）")
+
+
 async def main() -> int:
     await case_ok()
     await case_expired()
     await case_rejected()
     await case_unknown_fallback()
     await case_token_expired_early()
+    await case_no_prod_state_pollution()
     print("\n" + "=" * 52)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过")
