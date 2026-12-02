@@ -34,6 +34,40 @@ def _selftest() -> int:
         f"tkinter      = {tkinter.TkVersion}",
         f"config_json  = {'找到' if CONFIG_FILE.exists() else '无（用默认值）'}",
     ]
+    # 网络自检：把 api_base 与真实请求结果写出来。
+    # 之前出现过 urlopen 报 [Errno 2] No such file or directory——
+    # 那是 URL 不以 http 开头（base 为空）时的特征，必须能远程看出来。
+    try:
+        from tbeplus.config import load_config
+        from tbeplus.newsapi import NewsApi
+        cfg = load_config()
+        lines.append(f"api_base     = {cfg.api_base!r}")
+        lines.append(f"http_mode    = {cfg.http_mode}")
+        api = NewsApi("", cfg.api_base, timeout=30)
+        lines.append(f"request_url  = {api.base}/article/lists")
+        try:
+            items, count = api.list_page("", 1, 1)
+            lines.append(f"list_probe   = OK count={count} items={len(items)}")
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"list_probe   = FAIL {type(exc).__name__}: {exc}")
+            import traceback as _tb
+            lines.append("--- traceback ---")
+            lines.append(_tb.format_exc())
+            # 直接打最底层的原因
+            lines.append(f"--- ssl/proxy 环境 ---")
+            import os as _os
+            for k in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+                      "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                if _os.environ.get(k):
+                    lines.append(f"  {k}={_os.environ.get(k)}")
+            try:
+                import ssl as _ssl
+                lines.append(f"  ssl.OPENSSL_VERSION={_ssl.OPENSSL_VERSION}")
+                lines.append(f"  default_verify_paths={_ssl.get_default_verify_paths()}")
+            except Exception as exc2:  # noqa: BLE001
+                lines.append(f"  ssl 导入失败: {type(exc2).__name__}: {exc2}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"net_selftest = EXC {type(exc).__name__}: {exc}")
     out = base / "selftest.log"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     # onefile + windowed 下，导入过 tkinter 后正常 return 偶尔会卡在解释器清理；
@@ -43,9 +77,67 @@ def _selftest() -> int:
     os._exit(0)
 
 
+def _onepass() -> int:
+    """`exe --onepass [--real]`：无界面跑一次，把结果写 onepass.log。
+
+    交付诊断用：能在 exe 真实环境里验证"认证 + 取列表 + 处理文章"整条链路，
+    不用建窗口、不用人点。默认 dry-run（不真点赞），加 --real 才真点。
+    """
+    import asyncio
+    import traceback
+
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) \
+        else Path(__file__).resolve().parent
+    lines: list[str] = []
+    add = lines.append
+    real = "--real" in sys.argv
+    add(f"mode         = {'real' if real else 'dry-run'}")
+    try:
+        from tbeplus.config import load_config
+        from tbeplus.engine import LikeEngine, summarize
+
+        cfg = load_config()
+        cfg.portal_cards = []
+        cfg.dingtalk_news = True
+        cfg.skip_session_by_default = True
+        lim = 3
+        for arg in sys.argv:
+            if arg.startswith("--since="):
+                cfg.filter_since = arg.split("=", 1)[1]
+                add(f"filter_since = {cfg.filter_since}")
+            elif arg.startswith("--limit="):
+                lim = int(arg.split("=", 1)[1])
+        add(f"limit        = {lim}")
+        add(f"api_base     = {cfg.api_base!r}")
+        add(f"state.json   = {(Path(base) / 'state.json').exists()}")
+
+        async def run() -> None:
+            log = add
+            eng = LikeEngine(cfg, dry_run=not real, log=log)
+            ok = await eng.ensure_http()
+            add(f"ensure_http  = {ok}  source={eng._token_source}")
+            if not ok:
+                return
+            result = await eng.run(limit=lim)
+            add("--- summary ---")
+            add(summarize(result))
+
+        asyncio.run(run())
+    except Exception:  # noqa: BLE001
+        add("EXC:")
+        add(traceback.format_exc())
+    out = base / "onepass.log"
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 def main() -> int:
     if "--selftest" in sys.argv:
         return _selftest()
+    if "--onepass" in sys.argv:
+        return _onepass()
 
     # 图形界面要 tkinter。绝大多数官方 Python 都自带，个别精简版没有。
     try:

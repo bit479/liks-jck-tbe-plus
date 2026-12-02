@@ -42,6 +42,37 @@ USER_AGENT = (
 )
 
 
+def ensure_ssl_pem() -> None:
+    """兜底修复定制版 Python 的 SSL 证书文件缺失。
+
+    某些定制运行时的 ssl.SSLContext.__new__ 会强制加载
+    ``os.path.dirname(ssl.__file__)/codex-rejected-cas.pem``。
+    打包成 onefile 后这个文件常常不在，于是**任何 https 请求**都会
+    抛 FileNotFoundError（表现为 [Errno 2] No such file or directory），
+    新闻站接口全部不通——用户看到的就是"用不了"。
+
+    打包脚本已经会把它放到位；这里再做一层运行时自愈：
+    缺文件就从 assets 复制一份过去，失败也不抛。
+    """
+    try:
+        import ssl as _ssl
+        import sys as _sys
+        from .config import APP_DIR as _app_dir
+        pem = Path(_ssl.__file__).resolve().parent / "codex-rejected-cas.pem"
+        if pem.is_file():
+            return
+        for cand in (
+            Path(getattr(_sys, "_MEIPASS", "")) / "assets" / "codex-rejected-cas.pem",
+            Path(getattr(_sys, "_MEIPASS", "")) / "codex-rejected-cas.pem",
+            _app_dir / "assets" / "codex-rejected-cas.pem",
+        ):
+            if cand.is_file():
+                pem.write_bytes(cand.read_bytes())
+                return
+    except Exception:  # noqa: BLE001 - 兜底失败不影响主流程
+        pass
+
+
 class NewsApiError(RuntimeError):
     pass
 
@@ -88,6 +119,7 @@ class NewsApi:
         data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         url = f"{self.base}{path}"
+        ensure_ssl_pem()      # 缺 cert pem 时 https 会直接 FileNotFoundError
         if params:
             url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
         body = urllib.parse.urlencode(data).encode() if data is not None else None

@@ -267,6 +267,33 @@ async def case_no_prod_state_pollution() -> None:
     check(before == after, "生产 state.json 字节未变（未被假 token 污染）")
 
 
+async def case_ssl_pem_present() -> None:
+    """打包资源里必须带 codex-rejected-cas.pem。
+
+    2.1.0 的真实故障：定制版 Python 的 ssl.SSLContext.__new__ 会强制加载
+    这个 pem，onefile 没打包它 → 任何 https 请求都 FileNotFoundError
+    （报 [Errno 2]），新闻站全不通，用户看到"用不了"。
+    """
+    print("\n[7] SSL 证书文件兜底：pem 必须在打包资源里")
+    import tbeplus.newsapi as na
+    from tbeplus.config import APP_DIR
+
+    pem = APP_DIR / "assets" / "codex-rejected-cas.pem"
+    check(pem.is_file(), f"assets/codex-rejected-cas.pem 存在（{pem}）")
+    check(hasattr(na, "ensure_ssl_pem"), "newsapi.ensure_ssl_pem 存在")
+    try:
+        na.ensure_ssl_pem()
+        check(True, "ensure_ssl_pem 调用无异常")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"ensure_ssl_pem 抛异常：{exc}")
+    # 打包脚本必须引用它
+    build = (APP_DIR / "build_exe.py")
+    if build.is_file():
+        src = build.read_text(encoding="utf-8")
+        check("codex-rejected-cas.pem" in src,
+              "build_exe.py 会把它打进 exe 根目录")
+
+
 async def main() -> int:
     await case_ok()
     await case_expired()
@@ -274,6 +301,7 @@ async def main() -> int:
     await case_unknown_fallback()
     await case_token_expired_early()
     await case_no_prod_state_pollution()
+    await case_ssl_pem_present()
     print("\n" + "=" * 52)
     if FAILS:
         print(f"[FAIL] {len(FAILS)} 项未通过")

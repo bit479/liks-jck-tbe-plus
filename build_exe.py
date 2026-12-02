@@ -60,6 +60,17 @@ def main() -> int:
         "--distpath", str(dist),
         "--paths", str(ROOT),
     ]
+    # 关键：某些定制版 Python（如 Codex runtime）的 ssl.SSLContext.__new__
+    # 会强制 load os.path.dirname(ssl.__file__)/codex-rejected-cas.pem。
+    # onefile 下 ssl.py 在 _MEIPASS 根，所以 pem 必须也放到根目录，
+    # 否则**任何 https 请求都会 FileNotFoundError -> Errno 2**，
+    # 表现就是"新闻站接口全不通、用不了"。
+    pem = ROOT / "assets" / "codex-rejected-cas.pem"
+    if pem.is_file():
+        cmd += ["--add-data", f"{pem};."]
+    else:
+        print("警告：assets/codex-rejected-cas.pem 不存在，"
+              "定制版 Python 的 HTTPS 请求可能在 exe 里失败")
     cmd.append("--console" if "--console" in sys.argv else "--windowed")
     for mod in EXCLUDES:
         cmd += ["--exclude-module", mod]
